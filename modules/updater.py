@@ -242,34 +242,58 @@ class UpdaterPlugin:
             bat_fd, bat_path = tempfile.mkstemp(prefix="pagesmith_swap_", suffix=".bat")
             os.close(bat_fd)
             quoted_args = " ".join(f'"{p}"' for p in reopen_args)
-            bat_script = (
-                "@echo off\r\n"
-                "set _MEIPASS=\r\n"
-                "set _MEIPASS2=\r\n"
-                "set PYINSTALLER_RESET_ENVIRONMENT=1\r\n"
-                "cd /d \"%TEMP%\"\r\n"                      # never sit inside the dying _MEI folder
-                "set /a tries=0\r\n"
-                ":retry\r\n"
-                f'move /y "{new_bin_path}" "{current_exe}" > nul 2>&1\r\n'
-                "if errorlevel 1 (\r\n"
-                "  set /a tries+=1\r\n"
-                "  if %tries% GEQ 60 goto launch\r\n"
-                "  timeout /t 1 /nobreak > nul\r\n"
-                "  goto retry\r\n"
-                ")\r\n"
-                "timeout /t 2 /nobreak > nul\r\n"             # let the old process finish cleaning up
-                ":launch\r\n"
-                f'start "" "{current_exe}" {quoted_args}\r\n'
-                '(goto) 2>nul & del "%~f0"\r\n'
-            )
+            exe_dir = os.path.dirname(current_exe)
+            pids = f"{os.getpid()} {os.getppid()}"       # python child + onefile bootloader parent
+            # NOTE: the batch runs without a console, where timeout.exe fails instantly, so all
+            # delays use "ping -n N 127.0.0.1" instead. Progress is logged to %TEMP%\pagesmith_update.log
+            bat_script = "\r\n".join([
+                "@echo off",
+                "setlocal enabledelayedexpansion",
+                'set "LOG=%TEMP%\\pagesmith_update.log"',
+                'echo [%date% %time%] swap start > "%LOG%"',
+                "set PYINSTALLER_RESET_ENVIRONMENT=1",
+                "set _MEIPASS2=",
+                'cd /d "%TEMP%"',
+                "set /a n=0",
+                ":waitpid",
+                "set /a n+=1",
+                "set alive=0",
+                f"for %%P in ({pids}) do (",
+                '  tasklist /FI "PID eq %%P" /NH 2>nul | find "%%P" >nul && set alive=1',
+                ")",
+                'if "!alive!"=="1" if !n! LSS 60 (',
+                "  ping -n 2 127.0.0.1 >nul",
+                "  goto waitpid",
+                ")",
+                'echo old process gone (waited !n!) >> "%LOG%"',
+                "ping -n 3 127.0.0.1 >nul",
+                "set /a n=0",
+                ":swap",
+                f'move /y "{new_bin_path}" "{current_exe}" >> "%LOG%" 2>&1',
+                "if errorlevel 1 (",
+                "  set /a n+=1",
+                '  if !n! GEQ 40 (',
+                '    echo swap FAILED >> "%LOG%"',
+                "    goto launch",
+                "  )",
+                "  ping -n 2 127.0.0.1 >nul",
+                "  goto swap",
+                ")",
+                'echo swapped >> "%LOG%"',
+                "ping -n 4 127.0.0.1 >nul",
+                ":launch",
+                f'start "" /d "{exe_dir}" "{current_exe}" {quoted_args}',
+                'echo launched >> "%LOG%"',
+                '(goto) 2>nul & del "%~f0"',
+                "",
+            ])
             with open(bat_path, "w", encoding="utf-8") as f:
                 f.write(bat_script)
 
             subprocess.Popen(
                 ["cmd.exe", "/c", bat_path],
                 env=env, cwd=tempfile.gettempdir(), close_fds=True,
-                creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
-                               | subprocess.CREATE_NEW_PROCESS_GROUP),
+                creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP),
             )
         else:
             os.chmod(new_bin_path, 0o755)

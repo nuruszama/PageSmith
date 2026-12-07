@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 import modules
 from modules.pdfreader import DocumentTab, PdfReaderCanvas
 
-APP_VERSION = "v0.3.4"
+APP_VERSION = "v0.3.5"
 GITHUB_REPO = "nuruszama/PageSmith"
 
 GLOBAL_STYLESHEET = """

@@ -2,6 +2,7 @@ import sys
 import os
 import json
 import tempfile
+import time
 import subprocess
 import urllib.request
 from PySide6.QtCore import Qt, QTimer, QThread, Signal
@@ -86,61 +87,84 @@ class UpdateCheckWorker(QThread):
 
 
 class UpdateDownloadWorker(QThread):
-    progress = Signal(int)
+    progress = Signal(int, int)      # bytes downloaded, total bytes (0 = unknown)
     finished = Signal(str)
     failed = Signal(str)
+
+    IDLE_TIMEOUT = 20                # seconds without data before an attempt is abandoned
+    ATTEMPTS = 3
 
     def __init__(self, download_url: str, current_version: str):
         super().__init__()
         self.download_url = download_url
         self.current_version = current_version
 
+    def _download_once(self, temp_path: str) -> tuple[int, int]:
+        req = urllib.request.Request(
+            self.download_url,
+            headers={
+                "User-Agent": f"PageSmith/{self.current_version}",
+                "Accept": "application/octet-stream",
+                "Accept-Encoding": "identity",     # keep Content-Length accurate
+            },
+        )
+        downloaded, last_emit = 0, 0.0
+        with urllib.request.urlopen(req, timeout=self.IDLE_TIMEOUT) as resp:
+            total_size = int(resp.headers.get("Content-Length", 0) or 0)
+            self.progress.emit(0, total_size)
+            with open(temp_path, "wb") as f:
+                while True:
+                    if self.isInterruptionRequested():
+                        return -1, total_size
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if now - last_emit > 0.1:
+                        last_emit = now
+                        self.progress.emit(downloaded, total_size)
+        self.progress.emit(downloaded, total_size)
+        return downloaded, total_size
+
     def run(self):
-        temp_path = ""
+        # Plain temp folder: always writable and not synced/guarded like the app's own folder
+        suffix = ".exe" if sys.platform == "win32" else ""
+        fd, temp_path = tempfile.mkstemp(prefix="PageSmith_update_", suffix=suffix)
+        os.close(fd)
+        last_err = "unknown error"
         try:
-            req = urllib.request.Request(
-                self.download_url,
-                headers={"User-Agent": f"PageSmith/{self.current_version}"}
-            )
-            suffix = ".exe" if sys.platform == "win32" else ""
-            # Prefer the app's own folder (same drive -> instant, atomic rename on swap)
-            try:
-                fd, temp_path = tempfile.mkstemp(prefix="PageSmith_update_", suffix=suffix,
-                                                 dir=os.path.dirname(real_exe_path()))
-            except OSError:
-                fd, temp_path = tempfile.mkstemp(prefix="PageSmith_update_", suffix=suffix)
-            os.close(fd)
-
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                total_size = int(resp.headers.get("Content-Length", 0))
-                downloaded = 0
-                with open(temp_path, "wb") as f:
-                    while True:
-                        if self.isInterruptionRequested():
-                            f.close()
-                            if os.path.exists(temp_path):
-                                os.remove(temp_path)
-                            return
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if total_size > 0:
-                            self.progress.emit(int((downloaded / total_size) * 100))
-
-            # Sanity check: reject truncated downloads or HTML error pages
-            if downloaded < 5 * 1024 * 1024 or (total_size > 0 and downloaded != total_size):
-                raise RuntimeError(f"Incomplete binary download ({downloaded} bytes received).")
-
-            self.finished.emit(temp_path)
-        except Exception as exc:
-            if temp_path and os.path.exists(temp_path):
+            for attempt in range(1, self.ATTEMPTS + 1):
                 try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
+                    downloaded, total_size = self._download_once(temp_path)
+                    if downloaded < 0:                      # user cancelled
+                        self._cleanup(temp_path)
+                        return
+                    # Sanity check: reject truncated downloads or HTML error pages
+                    if downloaded < 5 * 1024 * 1024 or (total_size > 0 and downloaded != total_size):
+                        raise RuntimeError(f"Incomplete download ({downloaded} bytes received).")
+                    self.finished.emit(temp_path)
+                    return
+                except Exception as exc:
+                    last_err = f"{type(exc).__name__}: {exc}"
+                    if self.isInterruptionRequested():
+                        self._cleanup(temp_path)
+                        return
+                    time.sleep(1.5)
+            self._cleanup(temp_path)
+            self.failed.emit(f"{last_err}\n\n(tried {self.ATTEMPTS} times)")
+        except Exception as exc:
+            self._cleanup(temp_path)
             self.failed.emit(str(exc))
+
+    @staticmethod
+    def _cleanup(path: str):
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
 
 
 class UpdaterPlugin:
@@ -196,27 +220,54 @@ class UpdaterPlugin:
             self._start_self_update(latest_tag, download_url)
 
     def _start_self_update(self, latest_tag: str, download_url: str):
-        prog = QProgressDialog(f"Downloading PageSmith {latest_tag}...", "Cancel", 0, 100, self.ctx.window)
+        label = f"Downloading PageSmith {latest_tag}..."
+        prog = QProgressDialog(label, "Cancel", 0, 100, self.ctx.window)
         prog.setWindowTitle("Updating PageSmith")
         prog.setWindowModality(Qt.WindowModal)
+        prog.setAutoClose(False)
+        prog.setAutoReset(False)
         prog.setMinimumDuration(0)
-        prog.setValue(0)
+        prog.setRange(0, 0)                    # busy bar until we know the size / first bytes arrive
+        prog.show()
 
         self._downloader = UpdateDownloadWorker(download_url, self.ctx.app_version)
-        self._downloader.progress.connect(prog.setValue)
-        prog.canceled.connect(self._downloader.requestInterruption)
+        worker = self._downloader
+        state = {"done": False}
+
+        def on_progress(done: int, total: int):
+            mb = done / 1048576
+            if total > 0:
+                if prog.maximum() != 100:
+                    prog.setRange(0, 100)
+                prog.setValue(int(done * 100 / total))
+                prog.setLabelText(f"{label}\n{mb:.1f} / {total / 1048576:.1f} MB")
+            else:
+                prog.setRange(0, 0)
+                prog.setLabelText(f"{label}\n{mb:.1f} MB (size unknown)")
+
+        def on_cancel():
+            if not state["done"]:
+                worker.requestInterruption()
 
         def on_downloaded(temp_bin_path: str):
+            state["done"] = True
             prog.close()
             self._apply_binary_replacement(temp_bin_path)
 
         def on_failed(err: str):
+            state["done"] = True
             prog.close()
-            QMessageBox.critical(self.ctx.window, "Update Failed", f"Failed to download update:\n{err}")
+            QMessageBox.critical(
+                self.ctx.window, "Update Failed",
+                f"Failed to download update:\n{err}\n\n"
+                f"You can also download the latest release manually from\n"
+                f"https://github.com/{self.ctx.github_repo}/releases/latest")
 
-        self._downloader.finished.connect(on_downloaded)
-        self._downloader.failed.connect(on_failed)
-        self._downloader.start()
+        worker.progress.connect(on_progress)
+        prog.canceled.connect(on_cancel)
+        worker.finished.connect(on_downloaded)
+        worker.failed.connect(on_failed)
+        worker.start()
 
     def _apply_binary_replacement(self, new_bin_path: str):
         current_exe = real_exe_path()

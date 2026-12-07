@@ -26,6 +26,9 @@ Traditional 32-bit PDF viewers and takeoff tools hit memory ceilings and stutter
 * **Multi-Tab Workspace:** Open multiple drawing sets, schedules, and specifications side-by-side with drag-and-drop and Windows *"Open with"* support.
 * **Navigation & Search:** Page thumbnail strip, nested Bookmark / Table of Contents tree, instant view rotation, and full-document text search (`Ctrl + F`).
 
+* **Acrobat-style annotation tools:** text comments, text highlight, box, line, arrow, freehand draw, signature/image stamp and eraser. Edits are previewed instantly and written as real, editable PDF annotations on **Save (Ctrl+S)**; **Ctrl+Z** undoes unsaved edits.
+* **Safe saving:** writes to a temp file then swaps it in; unsaved-changes prompt on close and before updating.
+
 ---
 
 ## Download Portable Releases
@@ -48,6 +51,9 @@ Grab the latest compiled binaries directly from the **[Releases](https://github.
 | **Pan Canvas** | Click & Drag |
 | **Next / Previous Page** | `Page Down` / `Page Up` |
 | **Find Text** | `Ctrl + F` |
+| **Save / Save As** | `Ctrl + S` / `Ctrl + Shift + S` |
+| **Undo last edit** | `Ctrl + Z` |
+| **Back to Select tool** | `Esc` |
 
 ---
 

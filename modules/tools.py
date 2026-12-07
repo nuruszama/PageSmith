@@ -1,3 +1,4 @@
+import pymupdf
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QLineEdit, QPushButton, QLabel, QSpinBox, QWidget, QSizePolicy
@@ -165,10 +166,10 @@ class ReaderToolsPlugin:
     def rotate_view(self):
         tab = self.ctx.current_tab()
         if tab:
+            tab.flush_pending()
             page = tab.doc[tab.canvas.page_index]
             page.set_rotation((page.rotation + 90) % 360)
-            tab.canvas.render_page_sync()
-            tab.populate_thumbnails()
+            tab.structure_changed()      # marks the PDF as modified; Ctrl+S keeps the rotation
 
     def find_next(self):
         tab = self.ctx.current_tab()
@@ -180,11 +181,14 @@ class ReaderToolsPlugin:
         start_page = tab.canvas.page_index
         for offset in range(total):
             p_idx = (start_page + offset) % total
-            rects = tab.doc[p_idx].search_for(query)
+            page = tab.doc[p_idx]
+            rects = page.search_for(query)
             if rects:
+                rot = page.rotation_matrix          # text space -> displayed space
+                rects = [pymupdf.Rect(r * rot).normalize() for r in rects]
                 tab.go_to_page(p_idx)
                 tab.canvas.search_rects = rects
-                tab.canvas._draw_search_overlays()
+                tab.canvas._redraw_overlays()
                 self.sync_controls(tab)
                 self.ctx.status_bar.showMessage(f"Found {len(rects)} match(es) on Page {p_idx + 1}")
                 return

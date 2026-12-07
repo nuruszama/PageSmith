@@ -1,11 +1,10 @@
 import sys
 import os
-import pymupdf
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIcon, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QToolBar, QFileDialog,
-    QTabWidget, QStackedWidget, QPushButton, QLabel, QStatusBar
+    QTabWidget, QStackedWidget, QPushButton, QLabel, QStatusBar, QMessageBox
 )
 
 import modules
@@ -137,6 +136,11 @@ QMenu::separator {
 """
 
 
+def zoom_percent(scale: float) -> int:
+    """Acrobat-style percentage: 100% means 96 dpi (scale 1.333 in PDF points)."""
+    return int(round(scale * 72 / 96 * 100))
+
+
 def resource_path(relative_path: str) -> str:
     """Resolve bundled asset paths inside PyInstaller --onefile or source runs."""
     base_path = getattr(sys, "_MEIPASS", os.path.abspath("."))
@@ -183,23 +187,6 @@ class PageSmithContext:
         if hasattr(self.window, "_welcome_button_handler") and self.window._welcome_button_handler:
             return self.window._welcome_button_handler(label, callback, primary)
         return None
-
-    def reload_current_tab(self):
-        """Re-opens the active PDF from disk after an editor module modifies pages/annotations."""
-        tab = self.window.current_tab()
-        if not tab:
-            return
-        saved_page = tab.canvas.page_index
-        saved_zoom = tab.canvas.target_zoom
-        tab.doc.close()
-        tab.doc = pymupdf.open(tab.file_path)
-        tab.canvas.doc = tab.doc
-        tab.canvas.page_index = min(saved_page, max(0, len(tab.doc) - 1))
-        tab.canvas.target_zoom = saved_zoom
-        tab.canvas.render_page_sync()
-        tab.populate_thumbnails()
-        tab.populate_toc()
-        self.window._sync_workspace_state()
 
 
 class MainWindow(QMainWindow):
@@ -261,10 +248,18 @@ class MainWindow(QMainWindow):
     def open_file(self, path: str):
         if not os.path.isfile(path):
             return
-        tab = DocumentTab(path)
-        tab.canvas.zoom_changed.connect(
-            lambda z: self.lbl_zoom.setText(f"Zoom: {int((z / 1.5) * 100)}%")
-        )
+        for i in range(self.tabs.count()):            # already open? just switch to it
+            w = self.tabs.widget(i)
+            if isinstance(w, DocumentTab) and os.path.abspath(w.file_path) == os.path.abspath(path):
+                self.tabs.setCurrentIndex(i)
+                return
+        try:
+            tab = DocumentTab(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Cannot open PDF", f"{os.path.basename(path)}\n\n{exc}")
+            return
+        tab.canvas.zoom_changed.connect(lambda z: self.lbl_zoom.setText(f"Zoom: {zoom_percent(z)}%"))
+        tab.modified_changed.connect(lambda t=tab: self._on_tab_modified(t))
         name = os.path.basename(path)
         idx = self.tabs.addTab(tab, name)
         self.tabs.setCurrentIndex(idx)
@@ -284,7 +279,7 @@ class MainWindow(QMainWindow):
         if tab:
             self.main_toolbar.setVisible(True)
             self.central_stack.setCurrentWidget(self.tabs)
-            self.lbl_zoom.setText(f"Zoom: {int((tab.canvas.target_zoom / 1.5) * 100)}%")
+            self.lbl_zoom.setText(f"Zoom: {zoom_percent(tab.canvas.target_zoom)}%")
             pdf_name = os.path.basename(tab.file_path)
             self.setWindowTitle(f"{pdf_name} - PageSmith by Abdul Samad")
         else:
@@ -297,12 +292,57 @@ class MainWindow(QMainWindow):
             self._tools_sync_hook(tab)
         self.tab_changed.emit(tab)
 
+    def _on_tab_modified(self, tab: DocumentTab):
+        idx = self.tabs.indexOf(tab)
+        if idx >= 0:
+            name = os.path.basename(tab.file_path)
+            self.tabs.setTabText(idx, ("● " if tab.has_unsaved else "") + name)
+        if self._tools_sync_hook and tab is self.current_tab():
+            self._tools_sync_hook(tab)
+
+    def _ask_save(self, tab: DocumentTab) -> bool:
+        """True = OK to close this tab (saved or discarded); False = user cancelled."""
+        if not tab.has_unsaved:
+            return True
+        box = QMessageBox.question(
+            self, "Unsaved changes",
+            f"Save changes to {os.path.basename(tab.file_path)}?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        if box == QMessageBox.Cancel:
+            return False
+        if box == QMessageBox.Save:
+            try:
+                tab.save()
+            except Exception as exc:
+                QMessageBox.critical(self, "Save failed", str(exc))
+                return False
+        return True
+
+    def confirm_close_all(self) -> bool:
+        for i in range(self.tabs.count()):
+            tab = self.tabs.widget(i)
+            if isinstance(tab, DocumentTab) and not self._ask_save(tab):
+                return False
+        return True
+
     def close_tab(self, index: int):
         tab = self.tabs.widget(index)
         if isinstance(tab, DocumentTab):
-            tab.doc.close()
+            if not self._ask_save(tab):
+                return
+            tab.dispose()
         self.tabs.removeTab(index)
         self._sync_workspace_state()
+
+    def closeEvent(self, event):
+        if not self.confirm_close_all():
+            event.ignore()
+            return
+        for i in range(self.tabs.count()):
+            tab = self.tabs.widget(i)
+            if isinstance(tab, DocumentTab):
+                tab.dispose()
+        event.accept()
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():

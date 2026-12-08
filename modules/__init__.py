@@ -8,6 +8,7 @@ from modules import welcome
 from modules import tools
 from modules import pdfeditor
 from modules import organizer
+from modules import printing
 from modules import updater
 
 
@@ -18,6 +19,7 @@ def register_all(ctx) -> list:
         tools,
         pdfeditor,
         organizer,
+        printing,
         updater,
     ]
 

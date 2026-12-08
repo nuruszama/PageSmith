@@ -5,15 +5,20 @@ import time
 import pymupdf
 from PySide6.QtCore import Qt, QPointF, QRectF, QSize, QTimer, QThread, Signal
 from PySide6.QtGui import (
-    QImage, QPixmap, QPainter, QPainterPath, QPen, QColor, QBrush, QIcon, QFont
+    QImage, QPixmap, QPainter, QPainterPath, QPen, QColor, QBrush, QIcon, QFont,
+    QGuiApplication, QKeySequence, QShortcut
 )
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QTreeWidget,
     QTreeWidgetItem, QTabWidget, QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
-    QGraphicsRectItem, QGraphicsPathItem, QGraphicsSimpleTextItem, QInputDialog
+    QGraphicsRectItem, QGraphicsPathItem, QGraphicsSimpleTextItem, QInputDialog, QMenu
 )
 
 from modules.annotations import apply_edits
+from modules.selection import (
+    TextExtractWorker, extract_page_text, words_to_text, dist2_to_rect,
+    render_region, embedded_image
+)
 
 MAX_BASE_PIXELS = 24_000_000      # cap for the full-page backing image (huge A0/A1 sheets)
 DRAW_TOOLS = ("text", "highlight", "rect", "line", "arrow", "ink", "image", "erase")
@@ -75,6 +80,25 @@ class PdfReaderCanvas(QGraphicsView):
         self._preview = None
         self._last_page_flip = 0.0
 
+        # text / image selection state
+        self._text: dict | None = None        # {"words": [...], "images": [...]} for the current page
+        self._text_token = 0
+        self.sel_words: list[tuple] = []
+        self.sel_images: list[dict] = []
+        self._sel_items: list = []
+        self._sel_mode: str | None = None     # None | "pending" | "flow"
+        self._sel_anchor = 0
+        self._sel_press = QPointF()
+        self._midpan: QPointF | None = None
+        self._closed = False
+
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)
+        QShortcut(QKeySequence.Copy, self, activated=self.copy_selection,
+                  context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence.SelectAll, self, activated=self.select_all_text,
+                  context=Qt.WidgetWithChildrenShortcut)
+
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setFrameShape(QGraphicsView.NoFrame)
@@ -111,6 +135,10 @@ class PdfReaderCanvas(QGraphicsView):
         self._scene.clear()
         self.base_pixmap_item = self.hd_tile_item = self._preview = None
         self._search_items = []
+        self._sel_items = []
+        self.sel_words, self.sel_images, self._sel_mode = [], [], None
+        self._text = None
+        self._text_token += 1
 
         page = self.doc[self.page_index]
         r = page.rect
@@ -128,6 +156,7 @@ class PdfReaderCanvas(QGraphicsView):
         self._redraw_overlays()
         self.zoom_changed.emit(self.target_zoom)
         self._sharpen_timer.start()
+        QTimer.singleShot(150, lambda t=self._text_token: self._start_text_extract(t))
 
     def set_zoom_smooth(self, new_zoom: float):
         new_zoom = max(0.05, min(12.0, new_zoom))
@@ -174,6 +203,7 @@ class PdfReaderCanvas(QGraphicsView):
         self.hd_tile_item = item
 
     def shutdown(self):
+        self._closed = True
         self._sharpen_timer.stop()
         for w in list(self._workers):
             w.wait(3000)
@@ -280,12 +310,16 @@ class PdfReaderCanvas(QGraphicsView):
     # ------------------------------------------------------------------ tools
     def set_tool(self, tool: str):
         self.tool = tool
+        self._sel_mode = None
+        self._press = None
         if tool == "pan":
             self.setDragMode(QGraphicsView.ScrollHandDrag)
-            self.viewport().unsetCursor()
+            self.viewport().setCursor(Qt.OpenHandCursor)
         else:
             self.setDragMode(QGraphicsView.NoDrag)
-            self.viewport().setCursor(Qt.CrossCursor)
+            self.viewport().setCursor(Qt.IBeamCursor if tool == "select" else Qt.CrossCursor)
+            if tool not in ("select",):
+                self.clear_selection()
 
     def _to_page(self, scene_pt: QPointF) -> tuple[float, float]:
         r = self.doc[self.page_index].rect
@@ -300,20 +334,210 @@ class PdfReaderCanvas(QGraphicsView):
         ed.update(extra)
         return ed
 
+    # ------------------------------------------------------------------ text / image selection
+    def _start_text_extract(self, token: int):
+        if self._closed or self.doc.is_closed or token != self._text_token \
+                or self._text is not None or len(self.doc) == 0:
+            return
+        rot = self.doc[self.page_index].rotation
+        w = TextExtractWorker(self.file_path, self.page_index, rot, token)
+        w.ready.connect(self._on_text_ready)
+        w.finished.connect(lambda w=w: (self._workers.discard(w), w.deleteLater()))
+        self._workers.add(w)
+        w.start()
+
+    def _on_text_ready(self, token: int, page_idx: int, result: dict):
+        if token == self._text_token and page_idx == self.page_index and self._text is None:
+            self._text = result
+
+    def _ensure_text(self) -> dict:
+        """Text layer of the current page (computes synchronously if the background read isn't done)."""
+        if self._text is None:
+            self._text = extract_page_text(self.doc[self.page_index])
+        return self._text
+
+    def _page_pt(self, scene_pt: QPointF) -> tuple[float, float]:
+        return scene_pt.x() / self.base_zoom, scene_pt.y() / self.base_zoom
+
+    def _word_at(self, scene_pt: QPointF) -> int | None:
+        if self._text is None:
+            return None
+        x, y = self._page_pt(scene_pt)
+        for i, w in enumerate(self._text["words"]):
+            if w[0] <= x <= w[2] and w[1] <= y <= w[3]:
+                return i
+        return None
+
+    def _nearest_word(self, scene_pt: QPointF) -> int | None:
+        words = self._ensure_text()["words"]
+        if not words:
+            return None
+        x, y = self._page_pt(scene_pt)
+        return min(range(len(words)), key=lambda i: dist2_to_rect(x, y, words[i]))
+
+    def _set_selection(self, words=None, images=None):
+        self.sel_words = words or []
+        self.sel_images = images or []
+        self._draw_selection()
+
+    def _set_flow_selection(self, a: int, b: int):
+        lo, hi = min(a, b), max(a, b)
+        self._set_selection(words=self._text["words"][lo:hi + 1])
+
+    def clear_selection(self):
+        if self.sel_words or self.sel_images:
+            self._set_selection()
+
+    def _draw_selection(self):
+        for it in self._sel_items:
+            if it.scene():
+                self._scene.removeItem(it)
+        self._sel_items = []
+        bz = self.base_zoom
+        if self.sel_words:
+            path = QPainterPath()
+            for w in self.sel_words:
+                path.addRect(QRectF(w[0] * bz, w[1] * bz, (w[2] - w[0]) * bz, (w[3] - w[1]) * bz))
+            item = QGraphicsPathItem(path)
+            item.setPen(Qt.NoPen)
+            item.setBrush(QColor(60, 140, 255, 95))
+            item.setZValue(15)
+            self._scene.addItem(item)
+            self._sel_items.append(item)
+        for im in self.sel_images:
+            x0, y0, x1, y1 = im["bbox"]
+            item = QGraphicsRectItem(QRectF(x0 * bz, y0 * bz, (x1 - x0) * bz, (y1 - y0) * bz))
+            item.setPen(QPen(QColor(60, 140, 255), 2, Qt.DashLine))
+            item.setBrush(QColor(60, 140, 255, 40))
+            item.setZValue(15)
+            self._scene.addItem(item)
+            self._sel_items.append(item)
+
+    def select_all_text(self):
+        if self.tool not in ("pan", "select"):
+            return
+        words = self._ensure_text()["words"]
+        if not words:
+            self.message.emit("This page has no selectable text (it may be a scanned image).")
+            return
+        self._set_selection(words=list(words))
+        self.message.emit(f"Selected {len(words)} words — press Ctrl+C to copy.")
+
+    def copy_selection(self):
+        cb = QGuiApplication.clipboard()
+        if self.sel_words:
+            text = words_to_text(self.sel_words)
+            cb.setText(text)
+            self.message.emit(f"Copied {len(self.sel_words)} word(s) to the clipboard.")
+        elif self.sel_images:
+            page = self.doc[self.page_index]
+            im = self.sel_images[0]
+            img = embedded_image(self.doc, page, im["xref"], im["bbox"])
+            cb.setImage(img)
+            self.message.emit(f"Copied image ({img.width()}×{img.height()} px) to the clipboard.")
+        else:
+            self.message.emit("Nothing selected. Drag over text (or use the Select tool for images).")
+
+    def copy_region_image(self, rect: pymupdf.Rect, dpi: int = 300):
+        img = render_region(self.doc[self.page_index], rect, dpi)
+        QGuiApplication.clipboard().setImage(img)
+        self.message.emit(f"Copied region as image ({img.width()}×{img.height()} px) to the clipboard.")
+
+    def _images_at(self, a, b) -> list[dict]:
+        r = pymupdf.Rect(a, b).normalize()
+        if r.width < 3 and r.height < 3:               # click: topmost image under the point
+            hit = [im for im in self._ensure_text()["images"]
+                   if im["bbox"][0] <= a[0] <= im["bbox"][2] and im["bbox"][1] <= a[1] <= im["bbox"][3]]
+            return hit[-1:]
+        return [im for im in self._ensure_text()["images"] if r.intersects(pymupdf.Rect(im["bbox"]))]
+
+    def contextMenuEvent(self, e):
+        if self.tool not in ("pan", "select"):
+            return
+        menu = QMenu(self)
+        a_copy = menu.addAction("Copy")
+        a_copy.setEnabled(bool(self.sel_words or self.sel_images))
+        a_all = menu.addAction("Select All Text on Page")
+        a_page = menu.addAction("Copy Page as Image")
+        a_none = menu.addAction("Deselect")
+        chosen = menu.exec(e.globalPos())
+        if chosen is a_copy:
+            self.copy_selection()
+        elif chosen is a_all:
+            self.select_all_text()
+        elif chosen is a_page:
+            self.copy_region_image(self.doc[self.page_index].rect, 200)
+        elif chosen is a_none:
+            self.clear_selection()
+
+    # ------------------------------------------------------------------ mouse
     def mousePressEvent(self, e):
-        if self.tool == "pan" or e.button() != Qt.LeftButton:
+        self.setFocus()
+        if e.button() == Qt.MiddleButton:                    # middle-drag pans in every tool
+            self._midpan = e.position()
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+            e.accept()
+            return
+        if e.button() != Qt.LeftButton:
             return super().mousePressEvent(e)
-        self._press = self.mapToScene(e.position().toPoint())
-        self._ink = [self._press]
+        pos = self.mapToScene(e.position().toPoint())
+        if self.tool == "pan":
+            if self._word_at(pos) is not None:               # drag on text = select it; elsewhere = pan
+                self._sel_mode, self._sel_anchor, self._sel_press = "pending", self._word_at(pos), pos
+                e.accept()
+                return
+            self.clear_selection()
+            return super().mousePressEvent(e)
+        self._press = pos
+        self._ink = [pos]
+        if self.tool == "select":
+            self.clear_selection()
+            self._ensure_text()
         e.accept()
 
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton and self.tool in ("pan", "select"):
+            pos = self.mapToScene(e.position().toPoint())
+            if self.tool == "select":
+                self._ensure_text()
+            idx = self._word_at(pos)
+            if idx is not None:
+                self._sel_mode = None
+                self._press = None
+                self._set_selection(words=[self._text["words"][idx]])
+                e.accept()
+                return
+        super().mouseDoubleClickEvent(e)
+
     def mouseMoveEvent(self, e):
+        if self._midpan is not None:
+            d = e.position() - self._midpan
+            self._midpan = e.position()
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - int(d.x()))
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - int(d.y()))
+            e.accept()
+            return
+        if self._sel_mode in ("pending", "flow"):
+            cur = self.mapToScene(e.position().toPoint())
+            if self._sel_mode == "pending":
+                if abs(cur.x() - self._sel_press.x()) + abs(cur.y() - self._sel_press.y()) < 4:
+                    return
+                self._sel_mode = "flow"
+            idx = self._nearest_word(cur)
+            if idx is not None:
+                self._set_flow_selection(self._sel_anchor, idx)
+            e.accept()
+            return
         if self.tool == "pan" or self._press is None:
+            if self.tool == "pan" and not (e.buttons() & Qt.LeftButton) and self._text is not None \
+                    and len(self._text["words"]) < 30000:
+                over = self._word_at(self.mapToScene(e.position().toPoint())) is not None
+                self.viewport().setCursor(Qt.IBeamCursor if over else Qt.OpenHandCursor)
             return super().mouseMoveEvent(e)
         cur = self.mapToScene(e.position().toPoint())
         if self.tool == "ink":
             self._ink.append(cur)
-        if self.tool in ("highlight", "rect", "line", "arrow", "ink"):
+        if self.tool in ("highlight", "rect", "line", "arrow", "ink", "select", "snapshot"):
             self._update_preview(cur)
         e.accept()
 
@@ -323,11 +547,14 @@ class PdfReaderCanvas(QGraphicsView):
             self._preview = None
         bz = self.base_zoom
         pen = QPen(QColor.fromRgbF(*self.style["color"]), self.style["width"] * bz)
-        if self.tool in ("highlight", "rect"):
+        if self.tool in ("highlight", "rect", "select", "snapshot"):
             item = QGraphicsRectItem(QRectF(self._press, cur).normalized())
             if self.tool == "highlight":
                 item.setPen(QPen(QColor(230, 160, 0), 1, Qt.DashLine))
                 item.setBrush(QColor(255, 235, 0, 70))
+            elif self.tool in ("select", "snapshot"):
+                item.setPen(QPen(QColor(60, 140, 255), 1, Qt.DashLine))
+                item.setBrush(QColor(60, 140, 255, 40))
             else:
                 item.setPen(pen)
         else:
@@ -344,6 +571,21 @@ class PdfReaderCanvas(QGraphicsView):
         self._preview = item
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MiddleButton and self._midpan is not None:
+            self._midpan = None
+            self.set_tool(self.tool)                         # restore the tool's cursor
+            e.accept()
+            return
+        if self._sel_mode is not None:
+            was_flow = self._sel_mode == "flow"
+            self._sel_mode = None
+            if was_flow and self.sel_words:
+                cb = QGuiApplication.clipboard()
+                if cb.supportsSelection():                   # X11/Wayland middle-click paste
+                    cb.setText(words_to_text(self.sel_words), cb.Mode.Selection)
+                self.message.emit(f"{len(self.sel_words)} word(s) selected — Ctrl+C to copy.")
+            e.accept()
+            return
         if self.tool == "pan" or self._press is None:
             return super().mouseReleaseEvent(e)
         start, end = self._press, self.mapToScene(e.position().toPoint())
@@ -356,7 +598,12 @@ class PdfReaderCanvas(QGraphicsView):
         moved = abs(b[0] - a[0]) + abs(b[1] - a[1]) > 3
 
         t = self.tool
-        if t == "text":
+        if t == "select":
+            self._finish_marquee(a, b, moved)
+        elif t == "snapshot":
+            if moved:
+                self.copy_region_image(pymupdf.Rect(a, b).normalize())
+        elif t == "text":
             self._place_text(a)
         elif t == "image":
             self._place_image(a)
@@ -369,6 +616,24 @@ class PdfReaderCanvas(QGraphicsView):
         elif t == "ink" and len(self._ink) > 1:
             self.add_edit(self._edit("ink", [self._to_page(p) for p in self._ink]))
         self._ink = []
+
+    def _finish_marquee(self, a, b, moved: bool):
+        words = self._ensure_text()["words"]
+        if moved:
+            r = pymupdf.Rect(a, b).normalize()
+            picked = [w for w in words
+                      if r.x0 <= (w[0] + w[2]) / 2 <= r.x1 and r.y0 <= (w[1] + w[3]) / 2 <= r.y1]
+            if picked:
+                self._set_selection(words=picked)
+                self.message.emit(f"{len(picked)} word(s) selected — Ctrl+C to copy.")
+                return
+        imgs = self._images_at(a, b)
+        if imgs:
+            self._set_selection(images=imgs)
+            self.message.emit("Image selected — Ctrl+C to copy it.")
+        else:
+            self.clear_selection()
+            self.message.emit("Nothing selectable there. Use the Snapshot tool to copy any area as an image.")
 
     def _place_text(self, pt):
         text, ok = QInputDialog.getMultiLineText(self, "Add Text", "Text to place at this spot:")

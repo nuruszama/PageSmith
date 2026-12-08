@@ -1,7 +1,7 @@
 import os
 import pymupdf
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPixmap, QIcon
+from PySide6.QtGui import QAction, QColor, QKeySequence, QPixmap, QIcon
 from PySide6.QtWidgets import (
     QColorDialog, QDoubleSpinBox, QFileDialog, QLabel, QMenu, QMessageBox,
     QSpinBox, QToolBar, QToolButton, QWidget
@@ -9,7 +9,6 @@ from PySide6.QtWidgets import (
 
 # (tool id, label, tooltip)
 TOOLS = [
-    ("pan", "✋ Select", "Pan / select (Esc)"),
     ("text", "T Text", "Click on the page, then type text (editable FreeText comment)"),
     ("highlight", "▮ Highlight", "Drag over text to highlight it"),
     ("rect", "▭ Box", "Drag to draw a rectangle"),
@@ -62,18 +61,15 @@ class PdfEditorPlugin:
         self.edit_bar.setToolButtonStyle(Qt.ToolButtonTextOnly)
         win.addToolBarBreak()
         win.addToolBar(self.edit_bar)
-        self.group = QActionGroup(win)
-        self.group.setExclusive(True)
         self.tool_actions: dict[str, QAction] = {}
         for tid, label, tip in TOOLS:
             a = QAction(label, win)
             a.setCheckable(True)
             a.setToolTip(tip)
-            a.triggered.connect(lambda _=False, t=tid: self.set_tool(t))
-            self.group.addAction(a)
+            a.triggered.connect(lambda checked, t=tid: self.set_tool(t if checked else "pan"))
             self.edit_bar.addAction(a)
             self.tool_actions[tid] = a
-        self.tool_actions["pan"].setChecked(True)
+        win.tool_changed.connect(self._on_tool_changed)
 
         self.edit_bar.addSeparator()
         self.color_btn = QToolButton()
@@ -108,7 +104,7 @@ class PdfEditorPlugin:
 
         esc = QAction(win)
         esc.setShortcut(Qt.Key_Escape)
-        esc.triggered.connect(lambda: self._select_tool("pan"))
+        esc.triggered.connect(lambda: win.set_tool("pan"))
         win.addAction(esc)
 
         self.edit_bar.setVisible(False)
@@ -157,41 +153,32 @@ class PdfEditorPlugin:
 
     def _toggle_edit_bar(self, on: bool):
         self.edit_bar.setVisible(on and self.ctx.current_tab() is not None)
-        if not on:
-            self._select_tool("pan")
+        if not on and self.ctx.window.active_tool in self.tool_actions:
+            self.ctx.window.set_tool("pan")
 
     def _on_tab_changed(self, tab):
         self.edit_bar.setVisible(self.act_edit.isChecked() and tab is not None)
         if tab:
             self._apply_style_to_all()
-            tab.canvas.set_tool(self._current_tool())
-            if not getattr(tab, "_edit_hooked", False):
-                tab._edit_hooked = True
-                tab.canvas.message.connect(self.ctx.status_bar.showMessage)
 
-    def _current_tool(self) -> str:
+    def _on_tool_changed(self, tool: str):
         for tid, a in self.tool_actions.items():
-            if a.isChecked():
-                return tid
-        return "pan"
-
-    def _select_tool(self, tool: str):
-        self.tool_actions[tool].setChecked(True)
-        self.set_tool(tool)
+            a.blockSignals(True)
+            a.setChecked(tid == tool)
+            a.blockSignals(False)
 
     def set_tool(self, tool: str):
-        tab = self.ctx.current_tab()
-        if tool == "image" and tab:
+        win = self.ctx.window
+        if tool == "image" and self.ctx.current_tab():
             path, _ = QFileDialog.getOpenFileName(
-                self.ctx.window, "Select Signature / Image", "", "Images (*.png *.jpg *.jpeg)")
+                win, "Select Signature / Image", "", "Images (*.png *.jpg *.jpeg)")
             if not path:
-                return self._select_tool("pan")
+                return win.set_tool("pan")
             self._style("image", path)
             self.ctx.status_bar.showMessage("Click on the page where the image should go.")
         elif tool == "text":
             self.ctx.status_bar.showMessage("Click on the page where the text should go.")
-        if tab:
-            tab.canvas.set_tool(tool)
+        win.set_tool(tool)
 
     # ------------------------------------------------------------ file actions
     def _guard(self, fn, what: str):

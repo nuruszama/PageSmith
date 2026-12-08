@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 import modules
 from modules.pdfreader import DocumentTab, PdfReaderCanvas
 
-APP_VERSION = "v0.3.6"
+APP_VERSION = "v0.3.7"
 GITHUB_REPO = "nuruszama/PageSmith"
 
 GLOBAL_STYLESHEET = """
@@ -191,6 +191,7 @@ class PageSmithContext:
 
 class MainWindow(QMainWindow):
     tab_changed = Signal(object)
+    tool_changed = Signal(str)        # active mouse tool: pan | select | snapshot | text | highlight | ...
 
     def __init__(self):
         super().__init__()
@@ -200,6 +201,7 @@ class MainWindow(QMainWindow):
         self.loaded_plugins: list = []
         self._welcome_button_handler = None
         self._tools_sync_hook = None
+        self.active_tool = "pan"
 
         icon_file = resource_path("assets/icon.png")
         if os.path.exists(icon_file):
@@ -241,6 +243,14 @@ class MainWindow(QMainWindow):
         ctx = PageSmithContext(self)
         self.loaded_plugins = modules.register_all(ctx)
 
+    def set_tool(self, tool: str):
+        """Single place that switches the mouse tool; toolbars listen to tool_changed to update."""
+        self.active_tool = tool
+        tab = self.current_tab()
+        if tab:
+            tab.canvas.set_tool(tool)
+        self.tool_changed.emit(tool)
+
     def current_tab(self) -> DocumentTab | None:
         w = self.tabs.currentWidget()
         return w if isinstance(w, DocumentTab) else None
@@ -260,6 +270,7 @@ class MainWindow(QMainWindow):
             return
         tab.canvas.zoom_changed.connect(lambda z: self.lbl_zoom.setText(f"Zoom: {zoom_percent(z)}%"))
         tab.modified_changed.connect(lambda t=tab: self._on_tab_modified(t))
+        tab.canvas.message.connect(self.status.showMessage)
         name = os.path.basename(path)
         idx = self.tabs.addTab(tab, name)
         self.tabs.setCurrentIndex(idx)
@@ -288,6 +299,8 @@ class MainWindow(QMainWindow):
             self.lbl_zoom.setText("Zoom: 100%")
             self.setWindowTitle("PageSmith - Portable 64-Bit PDF Reader by Abdul Samad")
 
+        if tab:
+            tab.canvas.set_tool(self.active_tool)
         if self._tools_sync_hook:
             self._tools_sync_hook(tab)
         self.tab_changed.emit(tab)
@@ -332,6 +345,8 @@ class MainWindow(QMainWindow):
                 return
             tab.dispose()
         self.tabs.removeTab(index)
+        if isinstance(tab, DocumentTab):
+            tab.deleteLater()
         self._sync_workspace_state()
 
     def closeEvent(self, event):

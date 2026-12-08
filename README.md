@@ -27,6 +27,8 @@ Traditional 32-bit PDF viewers and takeoff tools hit memory ceilings and stutter
 * **Navigation & Search:** Page thumbnail strip, nested Bookmark / Table of Contents tree, instant view rotation, and full-document text search (`Ctrl + F`).
 
 * **Acrobat-style annotation tools:** text comments, text highlight, box, line, arrow, freehand draw, signature/image stamp and eraser. Edits are previewed instantly and written as real, editable PDF annotations on **Save (Ctrl+S)**; **Ctrl+Z** undoes unsaved edits.
+* **Print (Ctrl+P):** fit-to-paper or actual size with automatic tiling of large pages; page ranges, copies and Print-to-PDF via the system print dialog. Big drawings print in bands, so memory stays low.
+* **Select & copy:** drag over text to select it, Ctrl+C to copy (double-click selects a word, Ctrl+A selects the page). The Select tool copies text boxes and images; Snapshot copies any area, including vector drawings, as an image.
 * **Safe saving:** writes to a temp file then swaps it in; unsaved-changes prompt on close and before updating.
 
 ---

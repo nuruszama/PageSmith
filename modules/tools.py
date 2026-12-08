@@ -90,6 +90,24 @@ class ReaderToolsPlugin:
 
         tb.addSeparator()
 
+        # Mouse tools: Hand (pan; drag on text still selects it) / Select (marquee: text + images) / Snapshot
+        self.tool_actions = {}
+        for tid, label, tip in [
+            ("pan", "✋ Hand", "Hand: drag to pan. Dragging over text selects it (Ctrl+C copies). Middle-drag always pans."),
+            ("select", "⌶ Select", "Select: drag a box to select text, click an image to select it (Ctrl+C copies)"),
+            ("snapshot", "▣ Snapshot", "Snapshot: drag a box to copy that area as an image (works for vector drawings)"),
+        ]:
+            a = QAction(label, win)
+            a.setCheckable(True)
+            a.setToolTip(tip)
+            a.triggered.connect(lambda checked, t=tid: win.set_tool(t if checked else "pan"))
+            tb.addAction(a)
+            self.tool_actions[tid] = a
+        self.tool_actions["pan"].setChecked(True)
+        win.tool_changed.connect(self._on_tool_changed)
+
+        tb.addSeparator()
+
         # Compact Search Box
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Find (Ctrl+F)...")
@@ -115,6 +133,12 @@ class ReaderToolsPlugin:
         # Keep page controls synced whenever tabs or pages change
         win.tab_changed.connect(self.sync_controls)
         win._tools_sync_hook = self.sync_controls
+
+    def _on_tool_changed(self, tool: str):
+        for tid, a in self.tool_actions.items():
+            a.blockSignals(True)
+            a.setChecked(tid == tool)
+            a.blockSignals(False)
 
     def sync_controls(self, tab=None):
         tab = tab or self.ctx.current_tab()

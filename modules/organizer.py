@@ -421,24 +421,10 @@ class OrganizeDialog(QDialog):
 class OrganizerPlugin:
     def __init__(self, ctx):
         self.ctx = ctx
-        btn = QToolButton(ctx.window)
-        btn.setText("Pages ▾")
-        btn.setPopupMode(QToolButton.InstantPopup)
-        menu = QMenu(btn)
-        act = QAction("Organize Pages…", ctx.window)
-        act.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        act.triggered.connect(self.organize)
-        ctx.window.addAction(act)
-        menu.addAction(act)
-        a2 = QAction("Split Document…", ctx.window)
-        a2.triggered.connect(self.split)
-        menu.addAction(a2)
-        a3 = QAction("Document Properties…", ctx.window)
-        a3.triggered.connect(self.properties)
-        menu.addAction(a3)
-        btn.setMenu(menu)
-        # place before the right-aligned spacer's neighbours: just add to the toolbar
-        ctx.toolbar.addWidget(btn)
+        ctx.add_more_separator()
+        ctx.add_more_action("Organize Pages…", self.organize, QKeySequence("Ctrl+Shift+O"))
+        ctx.add_more_action("Split Document…", self.split)
+        ctx.add_more_action("Document Properties…", self.properties)
 
     def _tab(self):
         tab = self.ctx.current_tab()

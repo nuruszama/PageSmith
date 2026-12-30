@@ -117,9 +117,9 @@ class PrintPlugin:
     def __init__(self, ctx):
         self.ctx = ctx
         win = ctx.window
-        self.act_print = QAction("🖨 Print", win)
+        self.act_print = QAction("Print", win)
         self.act_print.setShortcut(QKeySequence.Print)
-        self.act_print.setToolTip("Print (Ctrl+P) — fit to paper")
+        self.act_print.setToolTip("Print (Ctrl+P) — fit to paper (click arrow for Actual Size tiled)")
         self.act_print.triggered.connect(lambda: self.print_current("fit"))
         win.addAction(self.act_print)
 

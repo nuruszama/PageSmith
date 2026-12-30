@@ -42,6 +42,132 @@ def real_exe_path() -> str:
     return os.path.abspath(sys.executable)
 
 
+def is_valid_binary(path: str) -> bool:
+    """Sanity check: verify downloaded file is large enough and has the right executable magic."""
+    try:
+        if os.path.getsize(path) < 5 * 1024 * 1024:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(4)
+        if sys.platform == "win32":
+            return head[:2] == b"MZ"
+        return head == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _cleanup_old_binary():
+    """Remove leftover .old executable from a previous Windows self-update."""
+    if not getattr(sys, "frozen", False):
+        return
+    old_path = real_exe_path() + ".old"
+    if os.path.exists(old_path):
+        try:
+            os.remove(old_path)
+        except OSError:
+            pass
+
+
+def _can_write_dir(folder: str) -> bool:
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".pagesmith_probe_", dir=folder)
+        os.close(fd)
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def build_windows_swap_script(new_bin_path: str, current_exe: str, expected_size: int,
+                              reopen_args: list[str], pids: list[int]) -> str:
+    """Build a reliable, console-less Windows batch swap script.
+
+    Key guarantees vs. the old script:
+      * chcp 65001 for Unicode paths; NO enabledelayedexpansion (safe if path contains '!').
+      * Exact CSV PID matching (tasklist field 2) so digits inside KB/other PIDs don't stall.
+      * Handles cross-drive & Defender locks by renaming current exe to .old and using copy /y
+        as a fallback when move /y fails.
+      * Verifies exact byte size after swap; NEVER silently launches the old version on failure.
+    """
+    exe_dir = os.path.dirname(current_exe)
+    old_exe = current_exe + ".old"
+    quoted_args = " ".join(f'"{p}"' for p in reopen_args)
+    pid_list = " ".join(str(p) for p in pids if p > 0)
+    safe_new = new_bin_path.replace("'", "''")
+    safe_exe = current_exe.replace("'", "''")
+    ps_nl = "' + [char]10 + '"
+    ps_msg = (
+        f"PageSmith could not replace the old executable automatically.{ps_nl}"
+        f"The new version was downloaded to:{ps_nl}{safe_new}{ps_nl}{ps_nl}"
+        f"Please close any running PageSmith window and replace:{ps_nl}{safe_exe}{ps_nl}{ps_nl}"
+        f"Log: %TEMP%\\pagesmith_update.log"
+    )
+
+    lines = [
+        "@echo off",
+        "chcp 65001 >nul",
+        'set "LOG=%TEMP%\\pagesmith_update.log"',
+        'echo [%date% %time%] swap start > "%LOG%"',
+        f'echo new="{new_bin_path}" target="{current_exe}" expected={expected_size} >> "%LOG%"',
+        "set PYINSTALLER_RESET_ENVIRONMENT=1",
+        "set _MEIPASS=",
+        "set _MEIPASS2=",
+        'cd /d "%TEMP%"',
+        "set /a n=0",
+        ":waitpid",
+        "set /a n+=1",
+        "set alive=0",
+        f"for %%P in ({pid_list}) do (",
+        '  tasklist /FI "PID eq %%P" /FO CSV /NH 2>nul | findstr /C:",\\"%%P\\"," >nul && set alive=1',
+        ")",
+        'if "%alive%"=="1" if %n% LSS 25 (',
+        "  ping -n 2 127.0.0.1 >nul",
+        "  goto waitpid",
+        ")",
+        'echo old process wait done (loops=%n%) >> "%LOG%"',
+        "ping -n 2 127.0.0.1 >nul",
+        "set /a n=0",
+        ":swap",
+        "set /a n+=1",
+        f'if exist "{old_exe}" del /f /q "{old_exe}" >> "%LOG%" 2>&1',
+        f'move /y "{new_bin_path}" "{current_exe}" >> "%LOG%" 2>&1',
+        "call :verify",
+        'if "%OK%"=="1" goto launch_new',
+        f'if exist "{current_exe}" move /y "{current_exe}" "{old_exe}" >> "%LOG%" 2>&1',
+        f'copy /y "{new_bin_path}" "{current_exe}" >> "%LOG%" 2>&1',
+        "call :verify",
+        'if "%OK%"=="1" (',
+        f'  if exist "{new_bin_path}" del /f /q "{new_bin_path}" >> "%LOG%" 2>&1',
+        f'  if exist "{old_exe}" del /f /q "{old_exe}" >> "%LOG%" 2>&1',
+        "  goto launch_new",
+        ")",
+        "if %n% LSS 30 (",
+        "  ping -n 2 127.0.0.1 >nul",
+        "  goto swap",
+        ")",
+        'echo SWAP_FAILED after %n% attempts >> "%LOG%"',
+        f'if not exist "{current_exe}" if exist "{old_exe}" move /y "{old_exe}" "{current_exe}" >> "%LOG%" 2>&1',
+        f'powershell -NoProfile -WindowStyle Hidden -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show(\'{ps_msg}\', \'PageSmith Update Failed\', \'OK\', \'Error\')" >nul 2>&1',
+        '(goto) 2>nul & del "%~f0"',
+        ":verify",
+        'set "OK=0"',
+        'set "NEWSIZE=0"',
+        f'if exist "{current_exe}" for %%A in ("{current_exe}") do set "NEWSIZE=%%~zA"',
+        f'echo verify size=%NEWSIZE% expected={expected_size} >> "%LOG%"',
+        f'if "%NEWSIZE%"=="{expected_size}" set "OK=1"',
+        "exit /b 0",
+        ":launch_new",
+        'echo SWAP_OK >> "%LOG%"',
+        f'if exist "{old_exe}" del /f /q "{old_exe}" >> "%LOG%" 2>&1',
+        "ping -n 2 127.0.0.1 >nul",
+        f'start "" /d "{exe_dir}" "{current_exe}" {quoted_args}',
+        'echo launched >> "%LOG%"',
+        '(goto) 2>nul & del "%~f0"',
+        "",
+    ]
+    return "\r\n".join(lines)
+
+
 class UpdateCheckWorker(QThread):
     update_available = Signal(str, str, str)
     up_to_date = Signal(str)
@@ -128,11 +254,19 @@ class UpdateDownloadWorker(QThread):
         self.progress.emit(downloaded, total_size)
         return downloaded, total_size
 
-    def run(self):
-        # Plain temp folder: always writable and not synced/guarded like the app's own folder
+    def _create_temp_path(self) -> str:
         suffix = ".exe" if sys.platform == "win32" else ""
-        fd, temp_path = tempfile.mkstemp(prefix="PageSmith_update_", suffix=suffix)
+        # Prefer exe's own directory (same drive -> instant atomic replace); fallback to %TEMP%
+        exe_dir = os.path.dirname(real_exe_path()) if getattr(sys, "frozen", False) else ""
+        if exe_dir and _can_write_dir(exe_dir):
+            fd, temp_path = tempfile.mkstemp(prefix="PageSmith_update_", suffix=suffix, dir=exe_dir)
+        else:
+            fd, temp_path = tempfile.mkstemp(prefix="PageSmith_update_", suffix=suffix)
         os.close(fd)
+        return temp_path
+
+    def run(self):
+        temp_path = self._create_temp_path()
         last_err = "unknown error"
         try:
             for attempt in range(1, self.ATTEMPTS + 1):
@@ -141,9 +275,8 @@ class UpdateDownloadWorker(QThread):
                     if downloaded < 0:                      # user cancelled
                         self._cleanup(temp_path)
                         return
-                    # Sanity check: reject truncated downloads or HTML error pages
-                    if downloaded < 5 * 1024 * 1024 or (total_size > 0 and downloaded != total_size):
-                        raise RuntimeError(f"Incomplete download ({downloaded} bytes received).")
+                    if (total_size > 0 and downloaded != total_size) or not is_valid_binary(temp_path):
+                        raise RuntimeError(f"Incomplete or invalid download ({downloaded} bytes received).")
                     self.finished.emit(temp_path)
                     return
                 except Exception as exc:
@@ -173,12 +306,15 @@ class UpdaterPlugin:
         self._checker: UpdateCheckWorker | None = None
         self._downloader: UpdateDownloadWorker | None = None
 
-        ctx.toolbar.addSeparator()
-        act_update = QAction("Check Updates", ctx.window)
-        act_update.triggered.connect(lambda: self.check_for_updates(manual=True))
-        ctx.toolbar.addAction(act_update)
+        _cleanup_old_binary()
 
-        ctx.add_welcome_action("Check Updates", lambda: self.check_for_updates(manual=True))
+        # Place Check for Updates in the unified More menu (and subtle welcome footer)
+        ctx.add_more_separator()
+        ctx.add_more_action("Check for Updates…", lambda: self.check_for_updates(manual=True))
+        if hasattr(ctx, "add_welcome_footer_action"):
+            ctx.add_welcome_footer_action("Check for Updates", lambda: self.check_for_updates(manual=True))
+        else:
+            ctx.add_welcome_action("Check Updates", lambda: self.check_for_updates(manual=True))
 
         # Silent check 2 seconds after startup
         QTimer.singleShot(2000, lambda: self.check_for_updates(manual=False))
@@ -187,7 +323,7 @@ class UpdaterPlugin:
         if self._checker and self._checker.isRunning():
             return
         if manual:
-            self.ctx.status_bar.showMessage("Checking GitHub for updates...")
+            self.ctx.status_bar.showMessage("Checking GitHub for updates…")
         self._checker = UpdateCheckWorker(self.ctx.github_repo, self.ctx.app_version, manual=manual)
         self._checker.update_available.connect(self._prompt_update)
         self._checker.up_to_date.connect(
@@ -220,7 +356,7 @@ class UpdaterPlugin:
             self._start_self_update(latest_tag, download_url)
 
     def _start_self_update(self, latest_tag: str, download_url: str):
-        label = f"Downloading PageSmith {latest_tag}..."
+        label = f"Downloading PageSmith {latest_tag}…"
         prog = QProgressDialog(label, "Cancel", 0, 100, self.ctx.window)
         prog.setWindowTitle("Updating PageSmith")
         prog.setWindowModality(Qt.WindowModal)
@@ -271,6 +407,17 @@ class UpdaterPlugin:
 
     def _apply_binary_replacement(self, new_bin_path: str):
         current_exe = real_exe_path()
+        exe_dir = os.path.dirname(current_exe)
+
+        # If folder isn't writable (e.g. Program Files), inform user instead of failing silently
+        if not _can_write_dir(exe_dir):
+            QMessageBox.warning(
+                self.ctx.window, "Update Needs Manual Replace",
+                f"PageSmith cannot write to:\n{exe_dir}\n\n"
+                f"The new version has been downloaded to:\n{new_bin_path}\n\n"
+                f"Please close PageSmith and replace the executable manually (or move PageSmith to a writable folder)."
+            )
+            return
 
         # Offer to save unsaved edits first; abort the update if the user cancels
         if not self.ctx.window.confirm_close_all():
@@ -290,54 +437,13 @@ class UpdaterPlugin:
         env = clean_child_env()
 
         if sys.platform == "win32":
+            expected_size = os.path.getsize(new_bin_path)
             bat_fd, bat_path = tempfile.mkstemp(prefix="pagesmith_swap_", suffix=".bat")
             os.close(bat_fd)
-            quoted_args = " ".join(f'"{p}"' for p in reopen_args)
-            exe_dir = os.path.dirname(current_exe)
-            pids = f"{os.getpid()} {os.getppid()}"       # python child + onefile bootloader parent
-            # NOTE: the batch runs without a console, where timeout.exe fails instantly, so all
-            # delays use "ping -n N 127.0.0.1" instead. Progress is logged to %TEMP%\pagesmith_update.log
-            bat_script = "\r\n".join([
-                "@echo off",
-                "setlocal enabledelayedexpansion",
-                'set "LOG=%TEMP%\\pagesmith_update.log"',
-                'echo [%date% %time%] swap start > "%LOG%"',
-                "set PYINSTALLER_RESET_ENVIRONMENT=1",
-                "set _MEIPASS2=",
-                'cd /d "%TEMP%"',
-                "set /a n=0",
-                ":waitpid",
-                "set /a n+=1",
-                "set alive=0",
-                f"for %%P in ({pids}) do (",
-                '  tasklist /FI "PID eq %%P" /NH 2>nul | find "%%P" >nul && set alive=1',
-                ")",
-                'if "!alive!"=="1" if !n! LSS 60 (',
-                "  ping -n 2 127.0.0.1 >nul",
-                "  goto waitpid",
-                ")",
-                'echo old process gone (waited !n!) >> "%LOG%"',
-                "ping -n 3 127.0.0.1 >nul",
-                "set /a n=0",
-                ":swap",
-                f'move /y "{new_bin_path}" "{current_exe}" >> "%LOG%" 2>&1',
-                "if errorlevel 1 (",
-                "  set /a n+=1",
-                '  if !n! GEQ 40 (',
-                '    echo swap FAILED >> "%LOG%"',
-                "    goto launch",
-                "  )",
-                "  ping -n 2 127.0.0.1 >nul",
-                "  goto swap",
-                ")",
-                'echo swapped >> "%LOG%"',
-                "ping -n 4 127.0.0.1 >nul",
-                ":launch",
-                f'start "" /d "{exe_dir}" "{current_exe}" {quoted_args}',
-                'echo launched >> "%LOG%"',
-                '(goto) 2>nul & del "%~f0"',
-                "",
-            ])
+            bat_script = build_windows_swap_script(
+                new_bin_path, current_exe, expected_size,
+                reopen_args, [os.getpid(), os.getppid()],
+            )
             with open(bat_path, "w", encoding="utf-8") as f:
                 f.write(bat_script)
 

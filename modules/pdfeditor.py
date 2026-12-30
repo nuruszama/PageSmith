@@ -9,14 +9,14 @@ from PySide6.QtWidgets import (
 
 # (tool id, label, tooltip)
 TOOLS = [
-    ("text", "T Text", "Click on the page, then type text (editable FreeText comment)"),
-    ("highlight", "▮ Highlight", "Drag over text to highlight it"),
-    ("rect", "▭ Box", "Drag to draw a rectangle"),
-    ("line", "╱ Line", "Drag to draw a line"),
-    ("arrow", "➜ Arrow", "Drag to draw an arrow"),
-    ("ink", "✎ Draw", "Freehand drawing"),
-    ("image", "✍ Sign/Image", "Click to stamp a signature or image (.png/.jpg)"),
-    ("erase", "⌫ Erase", "Click an annotation to remove it"),
+    ("text", "Text", "Click on the page, then type text (editable FreeText comment)"),
+    ("highlight", "Highlight", "Drag over text to highlight it"),
+    ("rect", "Box", "Drag to draw a rectangle"),
+    ("line", "Line", "Drag to draw a line"),
+    ("arrow", "Arrow", "Drag to draw an arrow"),
+    ("ink", "Draw", "Freehand drawing"),
+    ("image", "Sign / Image", "Click to stamp a signature or image (.png/.jpg)"),
+    ("erase", "Erase", "Click an annotation to remove it"),
 ]
 
 
@@ -26,11 +26,10 @@ class PdfEditorPlugin:
         win = ctx.window
         ctx.add_welcome_action("Edit PDF", self.open_pdf_to_edit, primary=False)
 
-        # ---- main toolbar: Edit toggle + File/Pages menu
-        ctx.toolbar.addSeparator()
-        self.act_edit = QAction("✎ Edit", win)
+        # ---- main toolbar: Markup toggle + Save (highlighted when dirty)
+        self.act_edit = QAction("Markup", win)
         self.act_edit.setCheckable(True)
-        self.act_edit.setToolTip("Show annotation & editing tools")
+        self.act_edit.setToolTip("Show or hide annotation & markup tools")
         self.act_edit.toggled.connect(self._toggle_edit_bar)
         ctx.toolbar.addAction(self.act_edit)
 
@@ -39,25 +38,23 @@ class PdfEditorPlugin:
         self.act_save.setToolTip("Save changes into this PDF (Ctrl+S)")
         self.act_save.triggered.connect(self.save)
         win.addAction(self.act_save)
-        ctx.toolbar.addAction(self.act_save)
+        self.btn_save = QToolButton(win)
+        self.btn_save.setDefaultAction(self.act_save)
+        ctx.toolbar.addWidget(self.btn_save)
+        win._save_state_hook = self._on_save_state
 
-        btn = QToolButton(win)
-        btn.setText("File & Pages ▾")
-        btn.setPopupMode(QToolButton.InstantPopup)
-        menu = QMenu(btn)
-        self._add(menu, "Save As...", self.save_as, QKeySequence.SaveAs)
-        self._add(menu, "Save a Copy...", self.save_copy)
-        menu.addSeparator()
-        self._add(menu, "Create New Blank PDF...", self.create_blank_pdf)
-        self._add(menu, "Append / Merge Another PDF...", self.merge_pdf)
-        self._add(menu, "Insert Blank Page After Current", self.insert_blank_page)
-        self._add(menu, "Rotate Current Page 90° CW (Permanent)", self.rotate_current_page)
-        self._add(menu, "Delete Current Page", self.delete_current_page)
-        btn.setMenu(menu)
-        ctx.toolbar.addWidget(btn)
+        # ---- unified More menu entries (File & Page operations)
+        ctx.add_more_action("Save As…", self.save_as, QKeySequence.SaveAs)
+        ctx.add_more_action("Save a Copy…", self.save_copy)
+        ctx.add_more_separator()
+        ctx.add_more_action("New Blank PDF…", self.create_blank_pdf)
+        ctx.add_more_action("Append / Merge Another PDF…", self.merge_pdf)
+        ctx.add_more_action("Insert Blank Page After Current", self.insert_blank_page)
+        ctx.add_more_action("Rotate Current Page 90° CW (Permanent)", self.rotate_current_page)
+        ctx.add_more_action("Delete Current Page", self.delete_current_page)
 
         # ---- second toolbar with the drawing tools
-        self.edit_bar = QToolBar("Edit Tools")
+        self.edit_bar = QToolBar("Markup Tools")
         self.edit_bar.setMovable(False)
         self.edit_bar.setToolButtonStyle(Qt.ToolButtonTextOnly)
         win.addToolBarBreak()
@@ -74,20 +71,24 @@ class PdfEditorPlugin:
 
         self.edit_bar.addSeparator()
         self.color_btn = QToolButton()
-        self.color_btn.setToolTip("Pick colour for text / shapes / drawing")
+        self.color_btn.setToolTip("Pick colour for text, shapes, and drawing")
         self.color_btn.clicked.connect(self.pick_color)
         self.edit_bar.addWidget(self.color_btn)
         self._color = QColor(217, 26, 26)
         self._paint_color_button()
 
-        self.edit_bar.addWidget(QLabel("  Text size "))
+        lbl_size = QLabel("Size")
+        lbl_size.setStyleSheet("color: #9da7b3; padding: 0 3px 0 8px;")
+        self.edit_bar.addWidget(lbl_size)
         self.size_spin = QSpinBox()
         self.size_spin.setRange(6, 200)
         self.size_spin.setValue(14)
         self.size_spin.valueChanged.connect(lambda v: self._style("size", v))
         self.edit_bar.addWidget(self.size_spin)
 
-        self.edit_bar.addWidget(QLabel("  Line "))
+        lbl_width = QLabel("Width")
+        lbl_width.setStyleSheet("color: #9da7b3; padding: 0 3px 0 8px;")
+        self.edit_bar.addWidget(lbl_width)
         self.width_spin = QDoubleSpinBox()
         self.width_spin.setRange(0.5, 30)
         self.width_spin.setSingleStep(0.5)
@@ -95,13 +96,19 @@ class PdfEditorPlugin:
         self.width_spin.valueChanged.connect(lambda v: self._style("width", v))
         self.edit_bar.addWidget(self.width_spin)
 
-        self.act_undo = QAction("↶ Undo", win)
+        self.act_undo = QAction("Undo", win)
         self.act_undo.setShortcut(QKeySequence.Undo)
         self.act_undo.setToolTip("Undo last unsaved edit (Ctrl+Z)")
         self.act_undo.triggered.connect(self.undo)
         win.addAction(self.act_undo)
         self.edit_bar.addSeparator()
         self.edit_bar.addAction(self.act_undo)
+
+        act_done = QAction("Done", win)
+        act_done.setToolTip("Close markup bar and return to Hand tool (Esc)")
+        act_done.triggered.connect(lambda: self.act_edit.setChecked(False))
+        self.edit_bar.addSeparator()
+        self.edit_bar.addAction(act_done)
 
         esc = QAction(win)
         esc.setShortcut(Qt.Key_Escape)
@@ -110,6 +117,12 @@ class PdfEditorPlugin:
 
         self.edit_bar.setVisible(False)
         win.tab_changed.connect(self._on_tab_changed)
+
+    def _on_save_state(self, dirty: bool):
+        self.act_save.setText("Save •" if dirty else "Save")
+        self.btn_save.setObjectName("saveDirtyButton" if dirty else "")
+        self.btn_save.style().unpolish(self.btn_save)
+        self.btn_save.style().polish(self.btn_save)
 
     # ------------------------------------------------------------ helpers
     def _add(self, menu, label, slot, shortcut=None):
@@ -127,10 +140,10 @@ class PdfEditorPlugin:
         return tab
 
     def _paint_color_button(self):
-        pm = QPixmap(16, 16)
+        pm = QPixmap(14, 14)
         pm.fill(self._color)
         self.color_btn.setIcon(QIcon(pm))
-        self.color_btn.setText(" Colour")
+        self.color_btn.setText(" Color")
         self.color_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
 
     def _style(self, key, value):

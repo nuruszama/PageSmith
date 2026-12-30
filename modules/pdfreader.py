@@ -972,7 +972,7 @@ class DocumentTab(QWidget):
         self.splitter.setHandleWidth(1)
 
         self.nav_tabs = QTabWidget()
-        self.nav_tabs.setMaximumWidth(185)
+        self.nav_tabs.setMaximumWidth(420)
         self.nav_tabs.setMinimumWidth(140)
         self.nav_tabs.setDocumentMode(True)
 
@@ -1010,6 +1010,7 @@ class DocumentTab(QWidget):
         self.splitter.addWidget(self.nav_tabs)
         self.splitter.addWidget(self.canvas)
         self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([180, 1200])
         layout.addWidget(self.splitter)
 
         self.populate_thumbnails()
@@ -1246,6 +1247,7 @@ class DocumentTab(QWidget):
             if item is not None:
                 self.thumb_list.scrollToItem(item)
             self._thumb_timer.start()
+            self.modified_changed.emit()   # keep toolbar page box & sheet size synced
 
     def _step_from_wheel(self, delta: int):
         target = self.canvas.page_index + delta

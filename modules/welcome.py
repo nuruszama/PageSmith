@@ -9,73 +9,11 @@ from PySide6.QtWidgets import (
 class WelcomePlugin:
     def __init__(self, ctx):
         self.ctx = ctx
-        screen = ctx.welcome_slot
-        screen.setStyleSheet("""
-            QWidget {
-                background-color: #20242b;
-                color: #e6edf3;
-            }
-            QLabel#titleLabel {
-                font-size: 28px;
-                font-weight: bold;
-                color: #ffffff;
-            }
-            QLabel#subtitleLabel {
-                font-size: 13px;
-                color: #9da7b3;
-            }
-            QFrame#card {
-                background-color: #181c22;
-                border: 1px solid #2d333b;
-                border-radius: 8px;
-            }
-            QLabel#cardHeader {
-                font-size: 12px;
-                font-weight: bold;
-                color: #e67e22;
-                background: transparent;
-            }
-            QLabel#actionText {
-                font-size: 12px;
-                color: #c9d1d9;
-                background: transparent;
-            }
-            QLabel#keyBadge {
-                font-size: 11px;
-                font-weight: 600;
-                color: #f0f6fc;
-                background-color: #282e37;
-                border: 1px solid #3d444d;
-                border-radius: 4px;
-                padding: 2px 7px;
-            }
-            QPushButton#recentItem {
-                background: transparent;
-                color: #e6edf3;
-                border: none;
-                border-radius: 5px;
-                padding: 6px 8px;
-                text-align: left;
-                font-size: 12px;
-            }
-            QPushButton#recentItem:hover {
-                background-color: #282e37;
-                color: #ffb36b;
-            }
-            QPushButton#linkButton {
-                background: transparent;
-                color: #9da7b3;
-                border: none;
-                padding: 2px 6px;
-                font-size: 11px;
-            }
-            QPushButton#linkButton:hover {
-                color: #ffb36b;
-                text-decoration: underline;
-            }
-        """)
+        self._screen = ctx.welcome_slot
+        self._secondary_buttons: list[QPushButton] = []
+        self._apply_welcome_theme(getattr(ctx.window, "theme", "dark"))
 
-        outer = QVBoxLayout(screen)
+        outer = QVBoxLayout(self._screen)
         outer.setAlignment(Qt.AlignCenter)
         outer.setSpacing(10)
 
@@ -132,9 +70,54 @@ class WelcomePlugin:
         ctx.window._welcome_button_handler = self.add_button
         ctx.window._welcome_footer_handler = self.add_footer_button
         ctx.window.recent_changed.connect(self._refresh_recent)
+        ctx.window.theme_changed.connect(self._apply_welcome_theme)
 
         self.add_button("Open PDF…", ctx.window.open_pdf_dialog, primary=True)
         self._refresh_recent()
+
+    def _apply_welcome_theme(self, theme: str):
+        is_light = (theme == "light")
+        bg = "#f3f5f8" if is_light else "#20242b"
+        text = "#1f2328" if is_light else "#e6edf3"
+        title = "#1f2328" if is_light else "#ffffff"
+        sub = "#57606a" if is_light else "#9da7b3"
+        card = "#ffffff" if is_light else "#181c22"
+        border = "#d0d7de" if is_light else "#2d333b"
+        border_hi = "#afb8c1" if is_light else "#3d444d"
+        badge_bg = "#eaeef2" if is_light else "#282e37"
+        accent = "#d97316" if is_light else "#e67e22"
+        accent_hi = "#b85500" if is_light else "#ffb36b"
+        action_txt = "#24292f" if is_light else "#c9d1d9"
+        self._screen.setStyleSheet(f"""
+            QWidget {{ background-color: {bg}; color: {text}; }}
+            QLabel#titleLabel {{ font-size: 28px; font-weight: bold; color: {title}; background: transparent; }}
+            QLabel#subtitleLabel {{ font-size: 13px; color: {sub}; background: transparent; }}
+            QFrame#card {{ background-color: {card}; border: 1px solid {border}; border-radius: 8px; }}
+            QLabel#cardHeader {{ font-size: 12px; font-weight: bold; color: {accent}; background: transparent; }}
+            QLabel#actionText {{ font-size: 12px; color: {action_txt}; background: transparent; }}
+            QLabel#keyBadge {{
+                font-size: 11px; font-weight: 600; color: {text};
+                background-color: {badge_bg}; border: 1px solid {border_hi};
+                border-radius: 4px; padding: 2px 7px;
+            }}
+            QPushButton#recentItem {{
+                background: transparent; color: {text}; border: none;
+                border-radius: 5px; padding: 6px 8px; text-align: left; font-size: 12px;
+            }}
+            QPushButton#recentItem:hover {{ background-color: {badge_bg}; color: {accent_hi}; }}
+            QPushButton#linkButton {{
+                background: transparent; color: {sub}; border: none; padding: 2px 6px; font-size: 11px;
+            }}
+            QPushButton#linkButton:hover {{ color: {accent_hi}; text-decoration: underline; }}
+        """)
+        for b in self._secondary_buttons:
+            b.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {badge_bg}; color: {text}; font-size: 13px; font-weight: 600;
+                    padding: 10px 22px; border-radius: 6px; border: 1px solid {border_hi};
+                }}
+                QPushButton:hover {{ background-color: {border}; }}
+            """)
 
     def _build_recent_card(self) -> QFrame:
         card = QFrame()
@@ -241,19 +224,8 @@ class WelcomePlugin:
                 QPushButton:pressed { background-color: #d35400; }
             """)
         else:
-            btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #282e37;
-                    color: #e6edf3;
-                    font-size: 13px;
-                    font-weight: 600;
-                    padding: 10px 22px;
-                    border-radius: 6px;
-                    border: 1px solid #3d444d;
-                }
-                QPushButton:hover { background-color: #343b46; border-color: #8b949e; }
-                QPushButton:pressed { background-color: #1f242b; }
-            """)
+            self._secondary_buttons.append(btn)
+            self._apply_welcome_theme(getattr(self.ctx.window, "theme", "dark"))
         btn.clicked.connect(callback)
         self.btn_row.addWidget(btn)
         return btn

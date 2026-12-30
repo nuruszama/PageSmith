@@ -78,7 +78,8 @@ class PdfEditorPlugin:
         self._paint_color_button()
 
         lbl_size = QLabel("Size")
-        lbl_size.setStyleSheet("color: #9da7b3; padding: 0 3px 0 8px;")
+        lbl_size.setObjectName("mutedLabel")
+        lbl_size.setStyleSheet("padding: 0 3px 0 8px;")
         self.edit_bar.addWidget(lbl_size)
         self.size_spin = QSpinBox()
         self.size_spin.setRange(6, 200)
@@ -87,7 +88,8 @@ class PdfEditorPlugin:
         self.edit_bar.addWidget(self.size_spin)
 
         lbl_width = QLabel("Width")
-        lbl_width.setStyleSheet("color: #9da7b3; padding: 0 3px 0 8px;")
+        lbl_width.setObjectName("mutedLabel")
+        lbl_width.setStyleSheet("padding: 0 3px 0 8px;")
         self.edit_bar.addWidget(lbl_width)
         self.width_spin = QDoubleSpinBox()
         self.width_spin.setRange(0.5, 30)

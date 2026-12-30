@@ -59,7 +59,8 @@ class ReaderToolsPlugin:
         tb.addWidget(self.page_spin)
 
         self.lbl_total_pages = QLabel("/ 0")
-        self.lbl_total_pages.setStyleSheet("color: #9da7b3; padding: 0 3px;")
+        self.lbl_total_pages.setObjectName("mutedLabel")
+        self.lbl_total_pages.setStyleSheet("padding: 0 3px;")
         tb.addWidget(self.lbl_total_pages)
 
         act_next = QAction("›", win)

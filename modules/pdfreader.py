@@ -69,6 +69,7 @@ class PdfReaderCanvas(QGraphicsView):
         self._page_origins: list[tuple[float, float]] = []
         self._scene_w = 0.0
         self._scene_h = 0.0
+        self._theme = "dark"
 
         self.tool = "pan"
         self.style = {"color": (0.85, 0.1, 0.1), "size": 14, "width": 2.0, "image": ""}
@@ -219,16 +220,23 @@ class PdfReaderCanvas(QGraphicsView):
         self.viewport().update()
 
     # ------------------------------------------------------------------ paper backdrop & shadows
+    def set_theme(self, theme: str):
+        self._theme = "light" if theme == "light" else "dark"
+        bg = "#dfe3e8" if self._theme == "light" else "#15181d"
+        self.setBackgroundBrush(QBrush(QColor(bg)))
+        self.viewport().update()
+
     def drawBackground(self, painter: QPainter, rect: QRectF):
-        painter.fillRect(rect, QColor("#15181d"))
+        is_light = (self._theme == "light")
+        painter.fillRect(rect, QColor("#dfe3e8" if is_light else "#15181d"))
         first, last = visible_page_range(self._page_origins, self._page_sizes, rect.top(), rect.bottom())
         if first < 0:
             return
         inv_z = 1.0 / max(0.05, self.target_zoom)
         sx, sy = 4.0 * inv_z, 5.0 * inv_z
-        shadow_brush = QBrush(QColor(0, 0, 0, 95))
+        shadow_brush = QBrush(QColor(0, 0, 0, 45 if is_light else 95))
         paper_brush = QBrush(QColor("#ffffff"))
-        border_pen = QPen(QColor("#2d333b"), 0)   # cosmetic 1px border at every zoom
+        border_pen = QPen(QColor("#b8c0cc" if is_light else "#2d333b"), 0)
 
         for i in range(first, last + 1):
             ox, oy = self._page_origins[i]
@@ -1391,9 +1399,12 @@ class DocumentTab(QWidget):
         if show:
             self._thumb_timer.start()
 
+    def set_theme(self, theme: str):
+        self.canvas.set_theme(theme)
+
     def _blank_thumb_icon(self) -> QIcon:
         pm = QPixmap(THUMB_W, THUMB_H)
-        pm.fill(QColor("#282e37"))
+        pm.fill(QColor("#e8ecf0" if self.canvas._theme == "light" else "#282e37"))
         return QIcon(pm)
 
     def populate_thumbnails(self):

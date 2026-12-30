@@ -1,7 +1,11 @@
+import getpass
+import json
+import re
 import sys
 import os
 from PySide6.QtCore import Qt, QEvent, QSettings, Signal
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QDragEnterEvent, QDropEvent
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QToolBar, QToolButton, QMenu,
     QFileDialog, QTabWidget, QStackedWidget, QPushButton, QLabel, QStatusBar,
@@ -11,9 +15,33 @@ from PySide6.QtWidgets import (
 import modules
 from modules.pdfreader import DocumentTab, PdfReaderCanvas
 
-APP_VERSION = "v0.4.1"
+APP_VERSION = "v0.4.2"
 GITHUB_REPO = "nuruszama/PageSmith"
 MAX_RECENT_FILES = 8
+
+
+def single_instance_name() -> str:
+    """Per-user IPC pipe/socket name so PDFs always open as tabs in the existing window."""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = "default"
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", user)
+    return f"PageSmith_SingleInstance_{safe}"
+
+
+def _try_forward_to_existing(server_name: str, pdf_paths: list[str]) -> bool:
+    """If another PageSmith window is already running, forward file paths to it."""
+    sock = QLocalSocket()
+    sock.connectToServer(server_name)
+    if not sock.waitForConnected(250):
+        return False
+    payload = (json.dumps([os.path.abspath(p) for p in pdf_paths]) + "\n").encode("utf-8")
+    sock.write(payload)
+    sock.flush()
+    sock.waitForBytesWritten(500)
+    sock.disconnectFromServer()
+    return True
 
 # Standard paper sizes in mm (short edge, long edge)
 _PAPER_SIZES_MM = [
@@ -44,205 +72,233 @@ def format_page_size(width_pt: float, height_pt: float) -> str:
     return f"{label}  •  {dims}" if label else dims
 
 
-GLOBAL_STYLESHEET = """
-QMainWindow, QWidget {
-    background-color: #20242b;
-    color: #e6edf3;
+_THEME_PALETTES = {
+    "dark": {
+        "bg": "#20242b", "surface": "#181c22", "canvas": "#15181d", "input": "#13161b",
+        "border": "#2d333b", "border_hi": "#3d444d", "text": "#e6edf3", "text_sub": "#c9d1d9",
+        "muted": "#9da7b3", "faint": "#6e7681", "hover": "#282e37", "btn_hover": "#343b46",
+        "accent": "#e67e22", "accent_hi": "#f39c12", "accent_text": "#ffb36b",
+        "accent_tint": "rgba(230, 126, 34, 0.22)", "sb_handle": "#30363d", "sb_hover": "#484f58",
+    },
+    "light": {
+        "bg": "#f3f5f8", "surface": "#ffffff", "canvas": "#dfe3e8", "input": "#ffffff",
+        "border": "#d0d7de", "border_hi": "#afb8c1", "text": "#1f2328", "text_sub": "#24292f",
+        "muted": "#57606a", "faint": "#6e7781", "hover": "#eaeef2", "btn_hover": "#e1e6ec",
+        "accent": "#d97316", "accent_hi": "#e67e22", "accent_text": "#b85500",
+        "accent_tint": "rgba(230, 126, 34, 0.16)", "sb_handle": "#c3cbd4", "sb_hover": "#9aa4b2",
+    },
+}
+
+
+def build_stylesheet(theme: str = "dark") -> str:
+    p = _THEME_PALETTES["light" if theme == "light" else "dark"]
+    return f"""
+QMainWindow, QWidget {{
+    background-color: {p['bg']};
+    color: {p['text']};
     font-family: "Segoe UI", "Inter", sans-serif;
     font-size: 12px;
-}
-QToolBar {
-    background-color: #181c22;
-    border-bottom: 1px solid #2d333b;
+}}
+QLabel#mutedLabel {{
+    color: {p['muted']};
+    background: transparent;
+}}
+QToolBar {{
+    background-color: {p['surface']};
+    border-bottom: 1px solid {p['border']};
     spacing: 3px;
     padding: 4px 8px;
-}
-QToolBar::separator {
-    background-color: #2d333b;
+}}
+QToolBar::separator {{
+    background-color: {p['border']};
     width: 1px;
     margin: 5px 5px;
-}
-QToolButton {
+}}
+QToolButton {{
     background-color: transparent;
-    color: #c9d1d9;
+    color: {p['text_sub']};
     border: 1px solid transparent;
     border-radius: 5px;
     padding: 4px 8px;
     font-weight: 500;
-}
-QToolButton:hover {
-    background-color: #282e37;
-    border-color: #3d444d;
-    color: #ffffff;
-}
-QToolButton:pressed {
-    background-color: #13161b;
-}
-QToolButton:checked {
-    background-color: rgba(230, 126, 34, 0.22);
-    border: 1px solid #e67e22;
-    color: #ffb36b;
-}
-QToolButton#saveDirtyButton {
-    background-color: #e67e22;
-    border: 1px solid #f39c12;
+}}
+QToolButton:hover {{
+    background-color: {p['hover']};
+    border-color: {p['border_hi']};
+    color: {p['text']};
+}}
+QToolButton:pressed {{
+    background-color: {p['input']};
+}}
+QToolButton:checked {{
+    background-color: {p['accent_tint']};
+    border: 1px solid {p['accent']};
+    color: {p['accent_text']};
+}}
+QToolButton#saveDirtyButton {{
+    background-color: {p['accent']};
+    border: 1px solid {p['accent_hi']};
     color: #ffffff;
     font-weight: 600;
-}
-QToolButton#saveDirtyButton:hover {
-    background-color: #f39c12;
-}
-QToolButton::menu-indicator {
+}}
+QToolButton#saveDirtyButton:hover {{
+    background-color: {p['accent_hi']};
+}}
+QToolButton::menu-indicator {{
     image: none;
-}
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
-    background-color: #13161b;
-    color: #f0f6fc;
-    border: 1px solid #30363d;
+}}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
+    background-color: {p['input']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
     border-radius: 5px;
     padding: 3px 6px;
-    selection-background-color: #e67e22;
-}
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-    border-color: #e67e22;
-}
-QComboBox::drop-down {
+    selection-background-color: {p['accent']};
+    selection-color: #ffffff;
+}}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
+    border-color: {p['accent']};
+}}
+QComboBox::drop-down {{
     border: none;
     width: 16px;
-}
-QComboBox QAbstractItemView {
-    background-color: #181c22;
-    color: #e6edf3;
-    border: 1px solid #30363d;
-    selection-background-color: #e67e22;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {p['surface']};
+    color: {p['text']};
+    border: 1px solid {p['border_hi']};
+    selection-background-color: {p['accent']};
     selection-color: #ffffff;
     outline: none;
-}
-QPushButton {
-    background-color: #282e37;
-    color: #e6edf3;
-    border: 1px solid #3d444d;
+}}
+QPushButton {{
+    background-color: {p['hover']};
+    color: {p['text']};
+    border: 1px solid {p['border_hi']};
     border-radius: 5px;
     padding: 4px 10px;
-}
-QPushButton:hover {
-    background-color: #343b46;
-    border-color: #8b949e;
-}
-QTabWidget::pane {
+}}
+QPushButton:hover {{
+    background-color: {p['btn_hover']};
+    border-color: {p['muted']};
+}}
+QTabWidget::pane {{
     border: none;
-    background-color: #15181d;
-}
-QTabBar::tab {
-    background-color: #181c22;
-    color: #9da7b3;
-    border-right: 1px solid #2d333b;
-    border-bottom: 1px solid #2d333b;
+    background-color: {p['canvas']};
+}}
+QTabBar::tab {{
+    background-color: {p['surface']};
+    color: {p['muted']};
+    border-right: 1px solid {p['border']};
+    border-bottom: 1px solid {p['border']};
     padding: 6px 14px;
     font-size: 12px;
-}
-QTabBar::tab:selected {
-    background-color: #20242b;
-    color: #ffffff;
-    border-bottom: 2px solid #e67e22;
-}
-QTabBar::tab:hover:!selected {
-    background-color: #232830;
-    color: #e6edf3;
-}
-QSplitter::handle {
-    background-color: #2d333b;
-}
-QSplitter::handle:hover {
-    background-color: #e67e22;
-}
-QListWidget, QTreeWidget {
-    background-color: #181c22;
-    color: #c9d1d9;
+}}
+QTabBar::tab:selected {{
+    background-color: {p['bg']};
+    color: {p['text']};
+    border-bottom: 2px solid {p['accent']};
+}}
+QTabBar::tab:hover:!selected {{
+    background-color: {p['hover']};
+    color: {p['text']};
+}}
+QSplitter::handle {{
+    background-color: {p['border']};
+}}
+QSplitter::handle:hover {{
+    background-color: {p['accent']};
+}}
+QListWidget, QTreeWidget {{
+    background-color: {p['surface']};
+    color: {p['text_sub']};
     border: none;
     outline: none;
-}
-QListWidget::item {
+}}
+QListWidget::item {{
     padding: 4px;
     border-radius: 5px;
-}
-QListWidget::item:selected, QTreeWidget::item:selected {
-    background-color: #282e37;
-    color: #ffb36b;
-}
-QScrollBar:vertical {
-    background: #15181d;
+}}
+QListWidget::item:selected, QTreeWidget::item:selected {{
+    background-color: {p['hover']};
+    color: {p['accent_text']};
+}}
+QScrollBar:vertical {{
+    background: {p['canvas']};
     width: 10px;
     margin: 0;
-}
-QScrollBar::handle:vertical {
-    background: #30363d;
+}}
+QScrollBar::handle:vertical {{
+    background: {p['sb_handle']};
     min-height: 28px;
     border-radius: 5px;
     margin: 2px;
-}
-QScrollBar::handle:vertical:hover {
-    background: #484f58;
-}
-QScrollBar:horizontal {
-    background: #15181d;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {p['sb_hover']};
+}}
+QScrollBar:horizontal {{
+    background: {p['canvas']};
     height: 10px;
     margin: 0;
-}
-QScrollBar::handle:horizontal {
-    background: #30363d;
+}}
+QScrollBar::handle:horizontal {{
+    background: {p['sb_handle']};
     min-width: 28px;
     border-radius: 5px;
     margin: 2px;
-}
-QScrollBar::handle:horizontal:hover {
-    background: #484f58;
-}
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {p['sb_hover']};
+}}
 QScrollBar::add-line, QScrollBar::sub-line,
-QScrollBar::add-page, QScrollBar::sub-page {
+QScrollBar::add-page, QScrollBar::sub-page {{
     background: none;
     border: none;
     height: 0;
     width: 0;
-}
-QStatusBar {
-    background-color: #181c22;
-    color: #9da7b3;
-    border-top: 1px solid #2d333b;
+}}
+QStatusBar {{
+    background-color: {p['surface']};
+    color: {p['muted']};
+    border-top: 1px solid {p['border']};
     font-size: 11px;
     padding: 0 6px;
-}
-QStatusBar::item {
+}}
+QStatusBar::item {{
     border: none;
-}
-QMenu {
-    background-color: #181c22;
-    color: #e6edf3;
-    border: 1px solid #30363d;
+}}
+QMenu {{
+    background-color: {p['surface']};
+    color: {p['text']};
+    border: 1px solid {p['border_hi']};
     border-radius: 6px;
     padding: 4px;
-}
-QMenu::item {
+}}
+QMenu::item {{
     padding: 6px 20px 6px 12px;
     border-radius: 4px;
-}
-QMenu::item:selected {
-    background-color: #e67e22;
+}}
+QMenu::item:selected {{
+    background-color: {p['accent']};
     color: #ffffff;
-}
-QMenu::separator {
+}}
+QMenu::separator {{
     height: 1px;
-    background: #2d333b;
+    background: {p['border']};
     margin: 4px 8px;
-}
-QToolTip {
-    background-color: #13161b;
-    color: #f0f6fc;
-    border: 1px solid #3d444d;
+}}
+QToolTip {{
+    background-color: {p['input']};
+    color: {p['text']};
+    border: 1px solid {p['border_hi']};
     padding: 4px 6px;
     font-size: 11px;
-}
+}}
 """
+
+
+GLOBAL_STYLESHEET = build_stylesheet("dark")
 
 
 def zoom_percent(scale: float) -> int:
@@ -319,6 +375,7 @@ class MainWindow(QMainWindow):
     tab_changed = Signal(object)
     tool_changed = Signal(str)        # active mouse tool: pan | select | snapshot | text | highlight | ...
     recent_changed = Signal()
+    theme_changed = Signal(str)       # "dark" | "light"
 
     def __init__(self):
         super().__init__()
@@ -331,7 +388,11 @@ class MainWindow(QMainWindow):
         self._tools_sync_hook = None
         self._zoom_sync_hook = None
         self._save_state_hook = None
+        self._ipc_server: QLocalServer | None = None
         self._settings = QSettings("PageSmith", "PageSmith")
+        self.theme = str(self._settings.value("theme", "dark") or "dark")
+        if self.theme not in ("dark", "light"):
+            self.theme = "dark"
         self.active_tool = "pan"
 
         icon_file = resource_path("assets/icon.png")
@@ -373,15 +434,96 @@ class MainWindow(QMainWindow):
 
         self._load_modules()
 
+        # Theme toggle (Day / Night mode) inside More menu & welcome footer
+        self.more_menu.addSeparator()
+        self.act_theme = self.add_more_action(
+            self._theme_menu_label(), self.toggle_theme, QKeySequence("Ctrl+Shift+T")
+        )
+        self._welcome_theme_btn = None
+        if self._welcome_footer_handler:
+            self._welcome_theme_btn = self._welcome_footer_handler(
+                self._theme_short_label(), self.toggle_theme
+            )
+
         # Append the single unified More ▾ button at the right end of the toolbar
         self.more_btn = QToolButton(self)
         self.more_btn.setText("More ▾")
-        self.more_btn.setToolTip("File, page organizer, properties & updates")
+        self.more_btn.setToolTip("File, forms, page organizer, theme & updates")
         self.more_btn.setPopupMode(QToolButton.InstantPopup)
         self.more_btn.setMenu(self.more_menu)
         self.main_toolbar.addWidget(self.more_btn)
 
+        self.apply_theme(self.theme)
         self.main_toolbar.setVisible(False)
+
+    # ------------------------------------------------------------------ theme (Day / Night)
+    def _theme_menu_label(self) -> str:
+        return "Switch to Day Mode (Light)" if self.theme == "dark" else "Switch to Night Mode (Dark)"
+
+    def _theme_short_label(self) -> str:
+        return "Day Mode" if self.theme == "dark" else "Night Mode"
+
+    def toggle_theme(self):
+        self.set_theme("light" if self.theme == "dark" else "dark")
+
+    def set_theme(self, theme: str):
+        theme = "light" if theme == "light" else "dark"
+        self.theme = theme
+        self._settings.setValue("theme", theme)
+        self.apply_theme(theme)
+
+    def apply_theme(self, theme: str):
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_stylesheet(theme))
+        p = _THEME_PALETTES[theme]
+        self.lbl_page_size.setStyleSheet(f"color: {p['muted']}; padding: 0 8px;")
+        self.lbl_version.setStyleSheet(f"color: {p['faint']}; padding: 0 4px;")
+        if hasattr(self, "act_theme"):
+            self.act_theme.setText(self._theme_menu_label())
+        if getattr(self, "_welcome_theme_btn", None) is not None:
+            self._welcome_theme_btn.setText(self._theme_short_label())
+        for i in range(self.tabs.count()):
+            tab = self.tabs.widget(i)
+            if isinstance(tab, DocumentTab):
+                tab.set_theme(theme)
+        self.theme_changed.emit(theme)
+
+    # ------------------------------------------------------------------ single-instance IPC
+    def attach_ipc_server(self, server: QLocalServer):
+        self._ipc_server = server
+        server.newConnection.connect(self._on_ipc_connection)
+
+    def _on_ipc_connection(self):
+        if self._ipc_server is None:
+            return
+        while self._ipc_server.hasPendingConnections():
+            sock = self._ipc_server.nextPendingConnection()
+            if sock is None:
+                continue
+            sock.readyRead.connect(lambda s=sock: self._read_ipc_socket(s))
+            if sock.bytesAvailable():
+                self._read_ipc_socket(sock)
+
+    def _read_ipc_socket(self, sock: QLocalSocket):
+        data = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
+        if not data:
+            return
+        for line in data.splitlines():
+            try:
+                paths = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(paths, list):
+                for p in paths:
+                    if isinstance(p, str) and p.lower().endswith(".pdf"):
+                        self.open_file(p)
+        # Bring existing window to the foreground cleanly
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        sock.disconnectFromServer()
 
     def eventFilter(self, obj, event):
         # Middle-click any tab to close it quickly
@@ -449,6 +591,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Cannot open PDF", f"{os.path.basename(path)}\n\n{exc}")
             return
+        tab.set_theme(self.theme)
         tab.canvas.zoom_changed.connect(
             lambda z, t=tab: self._zoom_sync_hook(z) if (self._zoom_sync_hook and t is self.current_tab()) else None
         )
@@ -560,6 +703,8 @@ class MainWindow(QMainWindow):
         if not self.confirm_close_all():
             event.ignore()
             return
+        if self._ipc_server is not None:
+            self._ipc_server.close()
         for i in range(self.tabs.count()):
             tab = self.tabs.widget(i)
             if isinstance(tab, DocumentTab):
@@ -585,17 +730,25 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setApplicationName("PageSmith")
     app.setStyle("Fusion")
-    app.setStyleSheet(GLOBAL_STYLESHEET)
+
+    pdf_args = [a for a in sys.argv[1:] if a.lower().endswith(".pdf")]
+    ipc_name = single_instance_name()
+    if _try_forward_to_existing(ipc_name, pdf_args):
+        sys.exit(0)
+
+    QLocalServer.removeServer(ipc_name)
+    ipc_server = QLocalServer()
+    ipc_server.listen(ipc_name)
 
     icon_file = resource_path("assets/icon.png")
     if os.path.exists(icon_file):
         app.setWindowIcon(QIcon(icon_file))
 
     window = MainWindow()
+    window.attach_ipc_server(ipc_server)
     window.show()
 
-    for arg in sys.argv[1:]:
-        if arg.lower().endswith(".pdf"):
-            window.open_file(arg)
+    for arg in pdf_args:
+        window.open_file(arg)
 
     sys.exit(app.exec())

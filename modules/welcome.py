@@ -92,7 +92,7 @@ class WelcomePlugin:
         title_lbl.setAlignment(Qt.AlignCenter)
         outer.addWidget(title_lbl)
 
-        sub_lbl = QLabel(f"64-Bit PDF Studio for Heavy Drawings by Abdul Samad  •  {ctx.app_version}")
+        sub_lbl = QLabel(f"64-Bit PDF Studio for Heavy Drawings  •  {ctx.app_version}")
         sub_lbl.setObjectName("subtitleLabel")
         sub_lbl.setAlignment(Qt.AlignCenter)
         outer.addWidget(sub_lbl)
@@ -121,7 +121,7 @@ class WelcomePlugin:
         self.footer_row = QHBoxLayout()
         self.footer_row.setAlignment(Qt.AlignCenter)
         self.footer_row.setSpacing(8)
-        credit = QLabel("Created by Abdul Samad")
+        credit = QLabel("by Abdul Samad")
         credit.setStyleSheet("color: #6e7681; font-size: 11px;")
         self.footer_row.addWidget(credit)
         sep = QLabel("•")

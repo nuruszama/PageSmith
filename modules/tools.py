@@ -95,6 +95,16 @@ class ReaderToolsPlugin:
         act_zin.triggered.connect(lambda: self.adjust_zoom(1.25))
         tb.addAction(act_zin)
 
+        act_fitw = QAction("Fit W", win)
+        act_fitw.setToolTip("Fit Page Width")
+        act_fitw.triggered.connect(self.fit_width)
+        tb.addAction(act_fitw)
+
+        act_fitp = QAction("Fit P", win)
+        act_fitp.setToolTip("Fit Full Page")
+        act_fitp.triggered.connect(self.fit_page)
+        tb.addAction(act_fitp)
+
         act_rot = QAction("Rotate", win)
         act_rot.setToolTip("Rotate view 90° clockwise (instant, does not modify file)")
         act_rot.triggered.connect(self.rotate_view)

@@ -43,6 +43,7 @@ class PdfReaderCanvas(QGraphicsView):
     pending_changed = Signal()        # unsaved overlay edits added / removed
     doc_changed = Signal()            # an existing annotation was deleted in the document
     page_step_requested = Signal(int)
+    page_clicked = Signal(int, float, float)  # (page_index, x_pt, y_pt) on short left-click in Hand tool
     message = Signal(str)
 
     def __init__(self, file_path: str, doc: pymupdf.Document, page_index: int = 0,
@@ -98,6 +99,7 @@ class PdfReaderCanvas(QGraphicsView):
         self._sel_anchor = 0
         self._sel_press = QPointF()
         self._midpan: QPointF | None = None
+        self._pan_press_pos: QPointF | None = None
         self._closed = False
         self._scroll_anim: QPropertyAnimation | None = None
         self._in_layout_sync = False
@@ -911,6 +913,7 @@ class PdfReaderCanvas(QGraphicsView):
                 e.accept()
                 return
             self.clear_selection()
+            self._pan_press_pos = e.position()
             return super().mousePressEvent(e)
         self._press = pos
         self._op_page = self._page_at_scene_pt(pos)
@@ -1013,6 +1016,13 @@ class PdfReaderCanvas(QGraphicsView):
             e.accept()
             return
         if self.tool == "pan" or self._press is None:
+            if self.tool == "pan" and e.button() == Qt.LeftButton and self._pan_press_pos is not None:
+                d = e.position() - self._pan_press_pos
+                self._pan_press_pos = None
+                if abs(d.x()) + abs(d.y()) < 5:
+                    sp = self.mapToScene(e.position().toPoint())
+                    pno, px, py = self._scene_to_page(sp)
+                    self.page_clicked.emit(pno, px, py)
             return super().mouseReleaseEvent(e)
         start, end = self._press, self.mapToScene(e.position().toPoint())
         pno = self._op_page

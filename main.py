@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 import modules
 from modules.pdfreader import DocumentTab, PdfReaderCanvas
 
-APP_VERSION = "v0.3.10"
+APP_VERSION = "v0.3.11"
 GITHUB_REPO = "nuruszama/PageSmith"
 MAX_RECENT_FILES = 8
 

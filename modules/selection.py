@@ -68,13 +68,14 @@ def dist2_to_rect(px: float, py: float, w: tuple) -> float:
     return dx * dx + dy * dy
 
 
-def pixmap_to_qimage(pix: pymupdf.Pixmap) -> QImage:
+def pixmap_to_qimage(pix: pymupdf.Pixmap, copy: bool = True) -> QImage:
     if pix.colorspace is None or pix.colorspace.n not in (1, 3):
         pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
     if pix.colorspace.n == 1:
         pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
     fmt = QImage.Format_RGBA8888 if pix.alpha else QImage.Format_RGB888
-    return QImage(pix.samples, pix.width, pix.height, pix.stride, fmt).copy()
+    img = QImage(pix.samples, pix.width, pix.height, pix.stride, fmt)
+    return img.copy() if copy else img
 
 
 def render_region(page: pymupdf.Page, rect: pymupdf.Rect, dpi: int = 300, max_pixels: int = 40_000_000) -> QImage:

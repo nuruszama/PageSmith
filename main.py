@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 import modules
 from modules.pdfreader import DocumentTab, PdfReaderCanvas
 
-APP_VERSION = "v0.3.7"
+APP_VERSION = "v0.3.8"
 GITHUB_REPO = "nuruszama/PageSmith"
 
 GLOBAL_STYLESHEET = """
@@ -276,7 +276,7 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(idx)
         self.central_stack.setCurrentWidget(self.tabs)
         self._sync_workspace_state()
-        self.status.showMessage(f"Opened {name} ({len(tab.doc)} pages)")
+        self.status.showMessage(f"Opened {name} ({len(tab.canvas._page_rects)} pages)")
 
     def open_pdf_dialog(self):
         paths, _ = QFileDialog.getOpenFileNames(

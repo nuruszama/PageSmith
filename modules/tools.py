@@ -84,7 +84,7 @@ class ReaderToolsPlugin:
         tb.addAction(act_fitp)
 
         act_rot = QAction("↻ 90°", win)
-        act_rot.setToolTip("Rotate Page 90° Clockwise")
+        act_rot.setToolTip("Rotate View 90° Clockwise (instant, does not modify file)")
         act_rot.triggered.connect(self.rotate_view)
         tb.addAction(act_rot)
 
@@ -190,34 +190,15 @@ class ReaderToolsPlugin:
     def rotate_view(self):
         tab = self.ctx.current_tab()
         if tab:
-            tab.flush_pending()
-            page = tab.doc[tab.canvas.page_index]
-            page.set_rotation((page.rotation + 90) % 360)
-            tab.structure_changed()      # marks the PDF as modified; Ctrl+S keeps the rotation
+            tab.canvas.rotate_view(90)
+            self.ctx.status_bar.showMessage("Rotated view 90° (use File & Pages ▸ Rotate Page Permanently to save).")
 
     def find_next(self):
         tab = self.ctx.current_tab()
         query = self.search_input.text().strip()
         if not tab or not query:
             return
-
-        total = len(tab.doc)
-        start_page = tab.canvas.page_index
-        for offset in range(total):
-            p_idx = (start_page + offset) % total
-            page = tab.doc[p_idx]
-            rects = page.search_for(query)
-            if rects:
-                rot = page.rotation_matrix          # text space -> displayed space
-                rects = [pymupdf.Rect(r * rot).normalize() for r in rects]
-                tab.go_to_page(p_idx)
-                tab.canvas.search_rects = rects
-                tab.canvas._redraw_overlays()
-                self.sync_controls(tab)
-                self.ctx.status_bar.showMessage(f"Found {len(rects)} match(es) on Page {p_idx + 1}")
-                return
-
-        self.ctx.status_bar.showMessage(f"No matches found for '{query}'")
+        tab.start_search(query)
 
 
 def register(ctx):

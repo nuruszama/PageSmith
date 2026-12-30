@@ -8,15 +8,16 @@ document when you press Apply, so you can experiment freely (with Undo / Redo).
 """
 import os
 import pymupdf
-from PySide6.QtCore import Qt, QSize, QTimer
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap, QTransform, QImage
+from PySide6.QtCore import Qt, QSize, QTimer, QPoint
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPixmap, QTransform, QImage
 from PySide6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QPushButton, QLabel,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QPushButton, QLabel,
     QFileDialog, QMessageBox, QMenu, QToolButton, QAbstractItemView, QFormLayout, QLineEdit,
-    QDialogButtonBox, QInputDialog
+    QDialogButtonBox, QInputDialog, QProgressDialog
 )
 
 THUMB = QSize(120, 160)
+MAX_EXPORT_PIXELS = 40_000_000
 
 
 def _pix_to_qpixmap(pix: pymupdf.Pixmap) -> QPixmap:
@@ -94,9 +95,26 @@ class OrganizeDialog(QDialog):
         bottom.addWidget(ok)
         lay.addLayout(bottom)
 
-        self._populate([{"kind": "doc", "n": i, "rot": 0} for i in range(len(self.doc))])
+        # Lazy thumbnail rendering for visible rows only
+        self._paint_timer = QTimer(self)
+        self._paint_timer.setSingleShot(True)
+        self._paint_timer.setInterval(25)
+        self._paint_timer.timeout.connect(self._paint_visible)
+        self.view.verticalScrollBar().valueChanged.connect(lambda _: self._paint_timer.start())
+
+        self._blank_pm = QPixmap(THUMB)
+        self._blank_pm.fill(QColor("#2d333b"))
+        self._blank_icon = QIcon(self._blank_pm)
+
+        with self.tab.doc_lock:
+            n_pages = len(self.doc)
+        self._populate([{"kind": "doc", "n": i, "rot": 0} for i in range(n_pages)])
         self._last = self._snapshot()
         self._refresh_buttons()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._paint_timer.start()
 
     # ---------------------------------------------------------------- model <-> list
     def _snapshot(self) -> list[dict]:
@@ -104,26 +122,41 @@ class OrganizeDialog(QDialog):
 
     def _populate(self, entries: list[dict]):
         self._gen += 1
-        gen = self._gen
         self.view.blockSignals(True)
         self.view.clear()
         for e in entries:
-            item = QListWidgetItem("")
+            item = QListWidgetItem(self._blank_icon, "")
             item.setData(Qt.UserRole, e)
             item.setTextAlignment(Qt.AlignCenter)
             item.setFlags(item.flags() | Qt.ItemIsDragEnabled)
             self.view.addItem(item)
         self.view.blockSignals(False)
         self._renumber()
+        self._paint_timer.start()
 
-        def fill(start: int):
-            if gen != self._gen:
-                return
-            for i in range(start, min(start + 6, self.view.count())):
-                self._paint(self.view.item(i))
-            if start + 6 < self.view.count():
-                QTimer.singleShot(5, lambda: fill(start + 6))
-        QTimer.singleShot(0, lambda: fill(0))
+    def _paint_visible(self):
+        total = self.view.count()
+        if total == 0:
+            return
+        vp = self.view.viewport().rect()
+        top_row = self.view.indexAt(QPoint(vp.left() + 8, vp.top() + 8)).row()
+        bot_row = self.view.indexAt(QPoint(vp.right() - 8, vp.bottom() - 8)).row()
+        if top_row < 0:
+            top_row = 0
+        if bot_row < 0:
+            bot_row = min(total - 1, top_row + 30)
+        lo, hi = max(0, top_row - 6), min(total - 1, bot_row + 12)
+        gen = self._gen
+        batch = 0
+        for i in range(lo, hi + 1):
+            it = self.view.item(i)
+            e = it.data(Qt.UserRole)
+            if e.get("_pm") is None:
+                self._paint(it)
+                batch += 1
+                if batch >= 8:
+                    QTimer.singleShot(5, lambda g=gen: g == self._gen and self._paint_visible())
+                    return
 
     def _source_page(self, e):
         if e["kind"] == "doc":
@@ -136,13 +169,21 @@ class OrganizeDialog(QDialog):
         e = item.data(Qt.UserRole)
         pm = e.get("_pm")
         if pm is None:
-            page = self._source_page(e)
-            if page is not None:
-                z = min(THUMB.width() / page.rect.width, THUMB.height() / page.rect.height)
-                pm = _pix_to_qpixmap(page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False))
+            if e["kind"] == "doc":
+                with self.tab.doc_lock:
+                    page = self._source_page(e)
+                    z = min(THUMB.width() / max(1.0, page.rect.width),
+                            THUMB.height() / max(1.0, page.rect.height))
+                    pm = _pix_to_qpixmap(page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False))
             else:
-                pm = QPixmap(THUMB)
-                pm.fill(Qt.white)
+                page = self._source_page(e)
+                if page is not None:
+                    z = min(THUMB.width() / max(1.0, page.rect.width),
+                            THUMB.height() / max(1.0, page.rect.height))
+                    pm = _pix_to_qpixmap(page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False))
+                else:
+                    pm = QPixmap(THUMB)
+                    pm.fill(Qt.white)
             e["_pm"] = pm
         if e["rot"] % 360:
             pm = pm.transformed(QTransform().rotate(e["rot"] % 360), Qt.SmoothTransformation)
@@ -230,12 +271,13 @@ class OrganizeDialog(QDialog):
 
     def _blank(self):
         pos = self._insert_position()
-        ref = self.doc[0].rect
-        if self._selected_rows():
-            e = self.view.item(self._selected_rows()[-1]).data(Qt.UserRole)
-            pg = self._source_page(e)
-            if pg is not None:
-                ref = pg.rect
+        with self.tab.doc_lock:
+            ref = self.doc[0].rect
+            if self._selected_rows():
+                e = self.view.item(self._selected_rows()[-1]).data(Qt.UserRole)
+                pg = self._source_page(e)
+                if pg is not None:
+                    ref = pg.rect
         it = QListWidgetItem("")
         it.setData(Qt.UserRole, {"kind": "blank", "w": ref.width, "h": ref.height, "rot": 0})
         self.view.insertItem(pos, it)
@@ -294,7 +336,8 @@ class OrganizeDialog(QDialog):
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
         try:
-            out = self._build_doc([self.view.item(r).data(Qt.UserRole) for r in rows])
+            with self.tab.doc_lock:
+                out = self._build_doc([self.view.item(r).data(Qt.UserRole) for r in rows])
             out.save(path, garbage=1, deflate=True)
             out.close()
             QMessageBox.information(self, "Extract", f"Saved {len(rows)} page(s) to\n{path}")
@@ -309,14 +352,37 @@ class OrganizeDialog(QDialog):
         dpi, ok = QInputDialog.getInt(self, "Export images", "Resolution (DPI):", 150, 36, 600)
         if not ok:
             return
+        prog = QProgressDialog("Exporting pages…", "Cancel", 0, len(rows), self)
+        prog.setWindowTitle("Export images")
+        prog.setWindowModality(Qt.WindowModal)
+        prog.setMinimumDuration(0)
         try:
-            tmp = self._build_doc([self.view.item(r).data(Qt.UserRole) for r in rows])
+            with self.tab.doc_lock:
+                tmp = self._build_doc([self.view.item(r).data(Qt.UserRole) for r in rows])
             base = os.path.splitext(os.path.basename(self.tab.file_path))[0]
+            exported = 0
+            clamped = 0
             for i, r in enumerate(rows):
-                tmp[i].get_pixmap(dpi=dpi, alpha=False).save(os.path.join(folder, f"{base}_p{r + 1:03d}.png"))
+                if prog.wasCanceled():
+                    break
+                prog.setValue(i)
+                prog.setLabelText(f"Exporting page {i + 1} of {len(rows)}…")
+                page = tmp[i]
+                z = dpi / 72.0
+                px = page.rect.width * page.rect.height * z * z
+                if px > MAX_EXPORT_PIXELS:
+                    z *= (MAX_EXPORT_PIXELS / px) ** 0.5
+                    clamped += 1
+                page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False).save(
+                    os.path.join(folder, f"{base}_p{r + 1:03d}.png"))
+                exported += 1
+                QApplication.processEvents()
+            prog.setValue(len(rows))
             tmp.close()
-            QMessageBox.information(self, "Export images", f"Wrote {len(rows)} PNG file(s) to\n{folder}")
+            note = f" ({clamped} oversized sheet(s) capped to 40 MP)" if clamped else ""
+            QMessageBox.information(self, "Export images", f"Wrote {exported} PNG file(s) to\n{folder}{note}")
         except Exception as exc:
+            prog.close()
             QMessageBox.critical(self, "Export failed", str(exc))
 
     # ---------------------------------------------------------------- apply
@@ -327,24 +393,26 @@ class OrganizeDialog(QDialog):
         """Rewrites the open document in memory: append new/imported pages, select(order), rotate."""
         entries = self.result_entries()
         order, rotations = [], []
-        for e in entries:
-            if e["kind"] == "doc":
-                order.append(e["n"])
-            elif e["kind"] == "blank":
-                self.doc.new_page(width=e["w"], height=e["h"])
-                order.append(len(self.doc) - 1)
-            else:
-                start = len(self.doc)
-                self.doc.insert_pdf(self._ext_docs[e["path"]], from_page=e["n"], to_page=e["n"])
-                order.append(start)
-            rotations.append(e["rot"])
-        self.doc.select(order)
-        for i, rot in enumerate(rotations):
-            if rot:
-                p = self.doc[i]
-                p.set_rotation((p.rotation + rot) % 360)
+        with self.tab.doc_lock:
+            for e in entries:
+                if e["kind"] == "doc":
+                    order.append(e["n"])
+                elif e["kind"] == "blank":
+                    self.doc.new_page(width=e["w"], height=e["h"])
+                    order.append(len(self.doc) - 1)
+                else:
+                    start = len(self.doc)
+                    self.doc.insert_pdf(self._ext_docs[e["path"]], from_page=e["n"], to_page=e["n"])
+                    order.append(start)
+                rotations.append(e["rot"])
+            self.doc.select(order)
+            for i, rot in enumerate(rotations):
+                if rot:
+                    p = self.doc[i]
+                    p.set_rotation((p.rotation + rot) % 360)
 
     def done(self, r):
+        self._paint_timer.stop()
         for d in self._ext_docs.values():
             d.close()
         super().done(r)
@@ -410,12 +478,13 @@ class OrganizerPlugin:
         base = os.path.splitext(os.path.basename(tab.file_path))[0]
         try:
             parts = 0
-            for start in range(0, total, n):
-                out = pymupdf.open()
-                out.insert_pdf(tab.doc, from_page=start, to_page=min(start + n, total) - 1)
-                parts += 1
-                out.save(os.path.join(folder, f"{base}_part{parts:02d}.pdf"), garbage=1, deflate=True)
-                out.close()
+            with tab.doc_lock:
+                for start in range(0, total, n):
+                    out = pymupdf.open()
+                    out.insert_pdf(tab.doc, from_page=start, to_page=min(start + n, total) - 1)
+                    parts += 1
+                    out.save(os.path.join(folder, f"{base}_part{parts:02d}.pdf"), garbage=1, deflate=True)
+                    out.close()
             self.ctx.status_bar.showMessage(f"Split into {parts} file(s) in {folder}")
         except Exception as exc:
             QMessageBox.critical(self.ctx.window, "Split failed", str(exc))
@@ -424,7 +493,9 @@ class OrganizerPlugin:
         tab = self._tab()
         if not tab:
             return
-        md = dict(tab.doc.metadata or {})
+        with tab.doc_lock:
+            md = dict(tab.doc.metadata or {})
+            page_count = len(tab.doc)
         dlg = QDialog(self.ctx.window)
         dlg.setWindowTitle("Document Properties")
         form = QFormLayout(dlg)
@@ -433,7 +504,7 @@ class OrganizerPlugin:
             fields[key] = QLineEdit(md.get(key) or "")
             fields[key].setMinimumWidth(380)
             form.addRow(key.capitalize(), fields[key])
-        form.addRow("Pages", QLabel(str(len(tab.doc))))
+        form.addRow("Pages", QLabel(str(page_count)))
         form.addRow("Producer", QLabel(md.get("producer") or "—"))
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(dlg.accept)
@@ -441,8 +512,9 @@ class OrganizerPlugin:
         form.addRow(bb)
         if dlg.exec() == QDialog.Accepted:
             md.update({k: f.text() for k, f in fields.items()})
-            tab.doc.set_metadata(md)
-            tab.mark_modified()
+            with tab.doc_lock:
+                tab.doc.set_metadata(md)
+            tab.mark_modified(invalidate_render=False, structural=False)
             self.ctx.status_bar.showMessage("Properties updated — press Ctrl+S to save.")
 
 

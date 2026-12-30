@@ -143,8 +143,7 @@ class PrintPlugin:
         if not tab:
             QMessageBox.information(self.ctx.window, "No PDF Open", "Open a PDF document first.")
             return
-        tab.flush_pending()                       # print what you see, including unsaved edits
-        total = len(tab.doc)
+        total = len(tab.canvas._page_rects)
         printer = QPrinter(QPrinter.HighResolution)
         printer.setDocName(os.path.basename(tab.file_path))
         printer.setFromTo(1, total)
@@ -155,6 +154,9 @@ class PrintPlugin:
         dlg.setMinMax(1, total)
         if dlg.exec() != QPrintDialog.Accepted:
             return
+
+        # Only bake pending edits once the user confirms printing (cancelling keeps Undo intact)
+        tab.flush_pending()
 
         rng = printer.printRange()
         if rng == QAbstractPrintDialog.PrintRange.CurrentPage:
@@ -176,7 +178,8 @@ class PrintPlugin:
         prog.setAutoClose(False)
         prog.setAutoReset(False)
         try:
-            done = print_pages(printer, tab.doc, pages, mode, prog)
+            with tab.doc_lock:
+                done = print_pages(printer, tab.doc, pages, mode, prog)
             prog.close()
             self.ctx.status_bar.showMessage(
                 "Sent to printer." if done else "Printing cancelled.")

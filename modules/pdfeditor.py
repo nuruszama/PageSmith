@@ -51,6 +51,7 @@ class PdfEditorPlugin:
         self._add(menu, "Create New Blank PDF...", self.create_blank_pdf)
         self._add(menu, "Append / Merge Another PDF...", self.merge_pdf)
         self._add(menu, "Insert Blank Page After Current", self.insert_blank_page)
+        self._add(menu, "Rotate Current Page 90° CW (Permanent)", self.rotate_current_page)
         self._add(menu, "Delete Current Page", self.delete_current_page)
         btn.setMenu(menu)
         ctx.toolbar.addWidget(btn)
@@ -254,7 +255,8 @@ class PdfEditorPlugin:
         tab.flush_pending()
         src = pymupdf.open(other)
         n = len(src)
-        tab.doc.insert_pdf(src)
+        with tab.doc_lock:
+            tab.doc.insert_pdf(src)
         src.close()
         tab.structure_changed()
         self.ctx.status_bar.showMessage(f"Appended {n} page(s) from {os.path.basename(other)} (unsaved).")
@@ -265,23 +267,42 @@ class PdfEditorPlugin:
             return
         tab.flush_pending()
         idx = tab.canvas.page_index
-        r = tab.doc[idx].rect
-        tab.doc.new_page(pno=idx + 1, width=r.width, height=r.height)
+        r = tab.canvas.page_rect(idx)
+        with tab.doc_lock:
+            tab.doc.new_page(pno=idx + 1, width=r.width, height=r.height)
         tab.structure_changed(goto_page=idx + 1)
+
+    def rotate_current_page(self):
+        tab = self._tab()
+        if not tab:
+            return
+        tab.flush_pending()
+        idx = tab.canvas.page_index
+        with tab.doc_lock:
+            page = tab.doc[idx]
+            page.set_rotation((page.rotation + 90) % 360)
+        tab.canvas.refresh_page_rects()
+        tab.canvas.invalidate_page(idx)
+        tab._thumbs_done.discard(idx)
+        tab.mark_modified(invalidate_render=False, structural=False)
+        tab.canvas.render_page_sync()
+        tab._thumb_timer.start()
+        self.ctx.status_bar.showMessage(f"Rotated Page {idx + 1} permanently (press Ctrl+S to save).")
 
     def delete_current_page(self):
         tab = self._tab()
         if not tab:
             return
-        if len(tab.doc) <= 1:
+        if len(tab.canvas._page_rects) <= 1:
             QMessageBox.warning(self.ctx.window, "Cannot Delete", "A PDF must contain at least 1 page.")
             return
         idx = tab.canvas.page_index
         if QMessageBox.question(self.ctx.window, "Delete Page", f"Delete Page {idx + 1}?") != QMessageBox.Yes:
             return
         tab.flush_pending()
-        tab.doc.delete_page(idx)
-        tab.structure_changed(goto_page=min(idx, len(tab.doc) - 1))
+        with tab.doc_lock:
+            tab.doc.delete_page(idx)
+        tab.structure_changed(goto_page=min(idx, len(tab.canvas._page_rects) - 2))
 
 
 def register(ctx):

@@ -328,7 +328,7 @@ class CreateDigitalIdDialog(QDialog):
             "Use it to cryptographically sign and tamper-seal your PDFs."
         )
         note.setWordWrap(True)
-        note.setStyleSheet("color: #9da7b3;")
+        note.setObjectName("mutedLabel")
         lay.addWidget(note)
 
         form = QFormLayout()
@@ -478,13 +478,14 @@ class SignPdfDialog(QDialog):
             "Signing saves incrementally so all previous signatures stay intact and cryptographically valid."
         )
         note.setWordWrap(True)
-        note.setStyleSheet("color: #9da7b3; font-size: 11px;")
+        note.setObjectName("mutedLabel")
+        note.setStyleSheet("font-size: 11px;")
         lay.addWidget(note)
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         ok_btn = bb.button(QDialogButtonBox.Ok)
         ok_btn.setText("Sign & Save…")
-        ok_btn.setStyleSheet("background: #e67e22; color: white; font-weight: bold; padding: 5px 16px;")
+        ok_btn.setObjectName("primaryButton")
         bb.accepted.connect(self._validate_accept)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)

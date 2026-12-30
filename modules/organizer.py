@@ -41,7 +41,7 @@ class OrganizeDialog(QDialog):
 
         lay = QVBoxLayout(self)
         hint = QLabel("Drag pages to reorder · Ctrl/Shift-click to select several · changes apply when you press Apply")
-        hint.setStyleSheet("color:#9da7b3;")
+        hint.setObjectName("mutedLabel")
         lay.addWidget(hint)
 
         self.view = QListWidget()
@@ -87,7 +87,7 @@ class OrganizeDialog(QDialog):
         bottom.addWidget(self.lbl)
         bottom.addStretch(1)
         ok = QPushButton("Apply")
-        ok.setStyleSheet("background:#e67e22;color:white;font-weight:bold;padding:5px 18px;")
+        ok.setObjectName("primaryButton")
         ok.clicked.connect(self.accept)
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)
@@ -102,8 +102,9 @@ class OrganizeDialog(QDialog):
         self._paint_timer.timeout.connect(self._paint_visible)
         self.view.verticalScrollBar().valueChanged.connect(lambda _: self._paint_timer.start())
 
+        is_light = getattr(self.tab.canvas, "_theme", "dark") == "light"
         self._blank_pm = QPixmap(THUMB)
-        self._blank_pm.fill(QColor("#2d333b"))
+        self._blank_pm.fill(QColor("#e8ecf0" if is_light else "#2d333b"))
         self._blank_icon = QIcon(self._blank_pm)
 
         with self.tab.doc_lock:

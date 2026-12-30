@@ -392,7 +392,8 @@ class FormStudioDialog(QDialog):
             "Calculated Acrobat fields update automatically in a safe sandbox."
         )
         info.setWordWrap(True)
-        info.setStyleSheet("color: #9da7b3; font-size: 11px;")
+        info.setObjectName("mutedLabel")
+        info.setStyleSheet("font-size: 11px;")
         fl.addWidget(info)
 
         self.scroll = QScrollArea()
@@ -409,7 +410,7 @@ class FormStudioDialog(QDialog):
         btn_imp = QPushButton("Import JSON…")
         btn_imp.clicked.connect(self._import_json)
         btn_apply = QPushButton("Apply Values to PDF")
-        btn_apply.setStyleSheet("background: #e67e22; color: white; font-weight: bold; padding: 5px 14px;")
+        btn_apply.setObjectName("primaryButton")
         btn_apply.clicked.connect(self._apply_values)
         f_btns.addWidget(btn_exp)
         f_btns.addWidget(btn_imp)
@@ -464,7 +465,7 @@ class FormStudioDialog(QDialog):
         af.addRow(self.lbl_calc, self.calc_box)
 
         btn_add = QPushButton("Add Field to PDF")
-        btn_add.setStyleSheet("background: #e67e22; color: white; font-weight: bold; padding: 5px 14px;")
+        btn_add.setObjectName("primaryButton")
         btn_add.clicked.connect(self._add_field)
         af.addRow("", btn_add)
         bl.addWidget(gb_add)
@@ -523,7 +524,7 @@ class FormStudioDialog(QDialog):
 
         if not self._fields:
             lbl = QLabel("No fillable form fields found. Switch to 'Form Builder & JS' to add some.")
-            lbl.setStyleSheet("color: #9da7b3;")
+            lbl.setObjectName("mutedLabel")
             self.fill_form.addRow(lbl)
 
         for f in self._fields:
@@ -572,7 +573,8 @@ class FormStudioDialog(QDialog):
                 self.fill_form.addRow(label, cmb)
             elif kind == "signature":
                 lbl = QLabel("Signature field — use Sign ▾ menu to digitally sign")
-                lbl.setStyleSheet("color: #ffb36b; font-size: 11px;")
+                lbl.setObjectName("accentLabel")
+                lbl.setStyleSheet("font-size: 11px;")
                 self.fill_form.addRow(label, lbl)
             elif f.get("multiline"):
                 edt = QPlainTextEdit(str(val or ""))
@@ -588,7 +590,6 @@ class FormStudioDialog(QDialog):
                 if f["script_calc"] or f["read_only"]:
                     edt.setReadOnly(True)
                     edt.setToolTip(f"Calculated field:\n{f['script_calc']}" if f["script_calc"] else "Read-only field")
-                    edt.setStyleSheet("background: #1c222b; color: #ffb36b;")
                 else:
                     edt.textChanged.connect(self._recalculate)
                 self._editors[name] = (kind, edt)
@@ -721,7 +722,8 @@ class FormStudioDialog(QDialog):
         dlg.resize(480, 260)
         vl = QVBoxLayout(dlg)
         hint = QLabel('Example:  AFSimple_Calculate("SUM", new Array("A", "B"));\nOr:  event.value = getField("Qty").value * getField("Rate").value;')
-        hint.setStyleSheet("color: #9da7b3; font-size: 11px;")
+        hint.setObjectName("mutedLabel")
+        hint.setStyleSheet("font-size: 11px;")
         vl.addWidget(hint)
         edit = QPlainTextEdit(f["script_calc"])
         vl.addWidget(edit, 1)

@@ -479,7 +479,9 @@ class PrintPreviewWidget(QWidget):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-        p.fillRect(self.rect(), QColor("#15181d"))
+        top = self.window()
+        is_light = (getattr(top, "theme", None) or getattr(top.parent(), "theme", "dark")) == "light"
+        p.fillRect(self.rect(), QColor("#dfe3e8" if is_light else "#15181d"))
 
         pw_mm, ph_mm = max(10.0, self._paper_mm[0]), max(10.0, self._paper_mm[1])
         pad = 24.0
@@ -490,9 +492,9 @@ class PrintPreviewWidget(QWidget):
         sx, sy = (self.width() - sw) * 0.5, (self.height() - sh_px) * 0.5
 
         # Drop shadow + white sheet
-        p.fillRect(QRectF(sx + 5, sy + 6, sw, sh_px), QColor(0, 0, 0, 120))
+        p.fillRect(QRectF(sx + 5, sy + 6, sw, sh_px), QColor(0, 0, 0, 50 if is_light else 120))
         p.fillRect(QRectF(sx, sy, sw, sh_px), QColor(255, 255, 255))
-        p.setPen(QPen(QColor("#3d444d"), 1))
+        p.setPen(QPen(QColor("#b8c0cc" if is_light else "#3d444d"), 1))
         p.drawRect(QRectF(sx, sy, sw, sh_px))
 
         ml, mt, mr, mb = self._margins_mm
@@ -632,7 +634,7 @@ class PrintStudioDialog(QDialog):
         self.btn_next.setFixedWidth(34)
         self.btn_next.clicked.connect(lambda: self._step_preview(1))
         self.lbl_summary = QLabel("")
-        self.lbl_summary.setStyleSheet("color: #9da7b3;")
+        self.lbl_summary.setObjectName("mutedLabel")
         nav.addWidget(self.btn_prev)
         nav.addWidget(self.lbl_sheet)
         nav.addWidget(self.btn_next)
@@ -647,12 +649,7 @@ class PrintStudioDialog(QDialog):
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_print = QPushButton("Print")
         self.btn_print.setDefault(True)
-        self.btn_print.setStyleSheet(
-            "QPushButton { background-color: #e67e22; color: #ffffff; font-weight: bold; "
-            "padding: 7px 26px; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background-color: #f39c12; }"
-            "QPushButton:pressed { background-color: #d35400; }"
-        )
+        self.btn_print.setObjectName("primaryButton")
         self.btn_print.clicked.connect(self._on_accept)
         footer.addWidget(self.btn_cancel)
         footer.addWidget(self.btn_print)
@@ -665,12 +662,7 @@ class PrintStudioDialog(QDialog):
 
     # ------------------------------------------------------------------ groups
     def _group_box(self, title: str) -> QGroupBox:
-        gb = QGroupBox(title)
-        gb.setStyleSheet(
-            "QGroupBox { border: 1px solid #2d333b; border-radius: 6px; margin-top: 8px; padding-top: 8px; font-weight: 600; color: #ffb36b; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
-        )
-        return gb
+        return QGroupBox(title)
 
     def _build_printer_group(self, to_pdf: bool) -> QGroupBox:
         gb = self._group_box("Printer")
@@ -767,10 +759,7 @@ class PrintStudioDialog(QDialog):
         for idx, (mid, label) in enumerate([("size", "Size"), ("poster", "Poster"), ("nup", "Multiple")]):
             b = QPushButton(label)
             b.setCheckable(True)
-            b.setStyleSheet(
-                "QPushButton { background: #181c22; border: 1px solid #30363d; border-radius: 5px; padding: 5px 12px; }"
-                "QPushButton:checked { background: rgba(230,126,34,0.22); border-color: #e67e22; color: #ffb36b; font-weight: 600; }"
-            )
+            b.setObjectName("modeTabButton")
             self.mode_grp.addButton(b, idx)
             tabs.addWidget(b)
             self.mode_btns[mid] = b

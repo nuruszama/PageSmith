@@ -10,7 +10,7 @@
 AppId={{8D6B2A1E-9C4F-4E3A-B2D7-7A1E5F9C0B42}
 AppName=PageSmith
 AppVersion={#AppVersion}
-AppVerName=PageSmith v{#AppVersion} by Abdul Samad
+AppVerName=PageSmith v{#AppVersion}
 AppPublisher=Abdul Samad
 AppPublisherURL=https://github.com/nuruszama/PageSmith
 AppSupportURL=https://github.com/nuruszama/PageSmith/issues
@@ -26,12 +26,13 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesAssociations=yes
 CloseApplications=yes
+CloseApplicationsFilter=PageSmith.exe
 RestartApplications=no
 OutputDir=..\dist
 OutputBaseFilename=PageSmith-Setup
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\PageSmith.exe
-UninstallDisplayName=PageSmith by Abdul Samad
+UninstallDisplayName=PageSmith
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -47,18 +48,19 @@ Name: "pdfassoc"; Description: "Register PageSmith as an option for opening .pdf
 Source: "..\dist\PageSmith.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\PageSmith"; Filename: "{app}\PageSmith.exe"; Comment: "PageSmith 64-Bit PDF Studio by Abdul Samad"
+Name: "{group}\PageSmith"; Filename: "{app}\PageSmith.exe"; Comment: "PageSmith"
 Name: "{group}\{cm:UninstallProgram,PageSmith}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\PageSmith"; Filename: "{app}\PageSmith.exe"; Tasks: desktopicon; Comment: "PageSmith 64-Bit PDF Studio by Abdul Samad"
+Name: "{autodesktop}\PageSmith"; Filename: "{app}\PageSmith.exe"; Tasks: desktopicon; Comment: "PageSmith"
 
 [Registry]
 ; Register in "Open With" for all PDFs
 Root: HKA; Subkey: "Software\Classes\Applications\PageSmith.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PageSmith.exe"" ""%1"""; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\Applications\PageSmith.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "PageSmith by Abdul Samad"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\PageSmith.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "PageSmith"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "PageSmith.PDF"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\PageSmith.PDF"; ValueType: string; ValueName: ""; ValueData: "PDF Document (PageSmith)"; Flags: uninsdeletekey; Tasks: pdfassoc
+Root: HKA; Subkey: "Software\Classes\PageSmith.PDF"; ValueType: string; ValueName: ""; ValueData: "PDF Document"; Flags: uninsdeletekey; Tasks: pdfassoc
 Root: HKA; Subkey: "Software\Classes\PageSmith.PDF\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\PageSmith.exe,0"; Tasks: pdfassoc
 Root: HKA; Subkey: "Software\Classes\PageSmith.PDF\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PageSmith.exe"" ""%1"""; Tasks: pdfassoc
 
 [Run]
 Filename: "{app}\PageSmith.exe"; Description: "{cm:LaunchProgram,PageSmith}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\PageSmith.exe"; Flags: nowait; Check: WizardSilent

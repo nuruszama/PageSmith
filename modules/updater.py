@@ -68,6 +68,17 @@ def _cleanup_old_binary():
             pass
 
 
+def is_installed_windows_app() -> bool:
+    """True when PageSmith was installed via Inno Setup (unins000.exe sits beside exe)."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return False
+    exe_dir = os.path.dirname(real_exe_path())
+    return any(
+        os.path.isfile(os.path.join(exe_dir, name))
+        for name in ("unins000.exe", "unins001.exe")
+    )
+
+
 def _can_write_dir(folder: str) -> bool:
     try:
         fd, probe = tempfile.mkstemp(prefix=".pagesmith_probe_", dir=folder)
@@ -197,11 +208,14 @@ class UpdateCheckWorker(QThread):
 
             target_asset = "PageSmith.exe" if sys.platform == "win32" else "PageSmith"
             download_url = ""
-            # If installed in a protected folder (e.g. C:\Program Files\), prefer the Setup installer
+            # Use Setup installer when installed via Inno Setup OR in a non-writable folder
             use_installer = (
                 sys.platform == "win32"
                 and getattr(sys, "frozen", False)
-                and not _can_write_dir(os.path.dirname(real_exe_path()))
+                and (
+                    is_installed_windows_app()
+                    or not _can_write_dir(os.path.dirname(real_exe_path()))
+                )
             )
             installer_url = ""
             for asset in data.get("assets", []):
@@ -268,7 +282,11 @@ class UpdateDownloadWorker(QThread):
 
     def _create_temp_path(self) -> str:
         suffix = ".exe" if sys.platform == "win32" else ""
-        # Prefer exe's own directory (same drive -> instant atomic replace); fallback to %TEMP%
+        # Download installers to %TEMP% (never inside {app}); portable exe next to itself if writable
+        if self.download_url.endswith("PageSmith-Setup.exe"):
+            fd, temp_path = tempfile.mkstemp(prefix="PageSmith_Setup_", suffix=suffix)
+            os.close(fd)
+            return temp_path
         exe_dir = os.path.dirname(real_exe_path()) if getattr(sys, "frozen", False) else ""
         if exe_dir and _can_write_dir(exe_dir):
             fd, temp_path = tempfile.mkstemp(prefix="PageSmith_update_", suffix=suffix, dir=exe_dir)
@@ -421,7 +439,7 @@ class UpdaterPlugin:
         worker.start()
 
     def _launch_windows_installer(self, setup_path: str):
-        """Launch PageSmith-Setup.exe (handles UAC elevation for Program Files installs)."""
+        """Launch PageSmith-Setup.exe silently (with UAC if needed) and relaunch after upgrade."""
         if not self.ctx.window.confirm_close_all():
             try:
                 os.remove(setup_path)
@@ -433,10 +451,17 @@ class UpdaterPlugin:
             if hasattr(tab, "dispose"):
                 tab.dispose()
         try:
-            # os.startfile triggers UAC cleanly on Windows if the installer needs elevation
             exe_dir = os.path.dirname(real_exe_path())
+            params = f'/SP- /SILENT /CLOSEAPPLICATIONS /DIR="{exe_dir}"'
             if sys.platform == "win32":
-                os.startfile(setup_path, "open", f'/DIR="{exe_dir}"')
+                import ctypes
+                needs_admin = not _can_write_dir(exe_dir)
+                verb = "runas" if needs_admin else "open"
+                rc = ctypes.windll.shell32.ShellExecuteW(
+                    None, verb, setup_path, params, tempfile.gettempdir(), 1
+                )
+                if rc <= 32:
+                    raise OSError(f"ShellExecuteW returned code {rc}")
             else:
                 subprocess.Popen([setup_path], start_new_session=True, close_fds=True)
             QApplication.quit()

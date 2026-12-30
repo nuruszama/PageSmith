@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 import modules
 from modules.pdfreader import DocumentTab, PdfReaderCanvas
 
-APP_VERSION = "v0.4.2"
+APP_VERSION = "v0.4.3"
 GITHUB_REPO = "nuruszama/PageSmith"
 MAX_RECENT_FILES = 8
 
@@ -101,6 +101,80 @@ QMainWindow, QWidget {{
 }}
 QLabel#mutedLabel {{
     color: {p['muted']};
+    background: transparent;
+}}
+QLabel#accentLabel {{
+    color: {p['accent_text']};
+    background: transparent;
+}}
+QGroupBox {{
+    border: 1px solid {p['border']};
+    border-radius: 6px;
+    margin-top: 8px;
+    padding: 10px 8px 8px 8px;
+    font-weight: 600;
+    color: {p['accent_text']};
+}}
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+}}
+QCheckBox, QRadioButton {{
+    color: {p['text']};
+    background: transparent;
+    spacing: 6px;
+}}
+QPushButton#primaryButton {{
+    background-color: {p['accent']};
+    color: #ffffff;
+    border: none;
+    border-radius: 5px;
+    padding: 6px 16px;
+    font-weight: 600;
+}}
+QPushButton#primaryButton:hover {{
+    background-color: {p['accent_hi']};
+}}
+QPushButton#modeTabButton {{
+    background-color: {p['surface']};
+    color: {p['text_sub']};
+    border: 1px solid {p['border']};
+    border-radius: 5px;
+    padding: 5px 12px;
+}}
+QPushButton#modeTabButton:hover {{
+    background-color: {p['hover']};
+    color: {p['text']};
+}}
+QPushButton#modeTabButton:checked {{
+    background-color: {p['accent_tint']};
+    border-color: {p['accent']};
+    color: {p['accent_text']};
+    font-weight: 600;
+}}
+QHeaderView::section {{
+    background-color: {p['surface']};
+    color: {p['text_sub']};
+    border: none;
+    border-right: 1px solid {p['border']};
+    border-bottom: 1px solid {p['border']};
+    padding: 5px 8px;
+    font-weight: 600;
+}}
+QPlainTextEdit, QTextEdit {{
+    background-color: {p['input']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 5px;
+    padding: 4px;
+}}
+QLineEdit:read-only, QPlainTextEdit:read-only {{
+    background-color: {p['hover']};
+    color: {p['accent_text']};
+}}
+QScrollArea {{
+    border: none;
     background: transparent;
 }}
 QToolBar {{
@@ -267,6 +341,9 @@ QStatusBar {{
 }}
 QStatusBar::item {{
     border: none;
+}}
+QTabBar::close-button {{
+    margin: 2px;
 }}
 QMenu {{
     background-color: {p['surface']};

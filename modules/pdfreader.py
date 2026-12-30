@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections import OrderedDict
 import os
 import threading
@@ -36,7 +38,7 @@ class PdfReaderCanvas(QGraphicsView):
     message = Signal(str)
 
     def __init__(self, file_path: str, doc: pymupdf.Document, page_index: int = 0,
-                 doc_lock: threading.RLock | None = None,
+                 doc_lock=None,
                  engine: PdfEngineWorker | None = None):
         super().__init__()
         self.file_path = file_path

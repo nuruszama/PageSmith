@@ -217,7 +217,7 @@ class ReaderToolsPlugin:
     def _on_spin_page(self, val: int):
         tab = self.ctx.current_tab()
         if tab:
-            tab.go_to_page(val - 1)
+            tab.go_to_page(val - 1, animate=True)
             if hasattr(self.ctx.window, "_update_page_size_label"):
                 self.ctx.window._update_page_size_label(tab)
 
@@ -226,7 +226,7 @@ class ReaderToolsPlugin:
         if tab:
             target = tab.canvas.page_index + delta
             if 0 <= target < len(tab.canvas._page_rects):
-                tab.go_to_page(target)
+                tab.go_to_page(target, animate=True)
                 self.sync_controls(tab)
 
     def adjust_zoom(self, factor: float):

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 import modules
 from modules.pdfreader import DocumentTab, PdfReaderCanvas
 
-APP_VERSION = "v0.3.11"
+APP_VERSION = "v0.3.12"
 GITHUB_REPO = "nuruszama/PageSmith"
 MAX_RECENT_FILES = 8
 
@@ -453,6 +453,7 @@ class MainWindow(QMainWindow):
             lambda z, t=tab: self._zoom_sync_hook(z) if (self._zoom_sync_hook and t is self.current_tab()) else None
         )
         tab.modified_changed.connect(lambda t=tab: self._on_tab_modified(t))
+        tab.page_changed.connect(lambda _p, t=tab: self._on_tab_page_changed(t))
         tab.canvas.message.connect(self.status.showMessage)
         name = os.path.basename(path)
         idx = self.tabs.addTab(tab, name)
@@ -500,6 +501,12 @@ class MainWindow(QMainWindow):
         if self._save_state_hook:
             self._save_state_hook(bool(tab and tab.has_unsaved))
         self.tab_changed.emit(tab)
+
+    def _on_tab_page_changed(self, tab: DocumentTab):
+        if tab is self.current_tab():
+            self._update_page_size_label(tab)
+            if self._tools_sync_hook:
+                self._tools_sync_hook(tab)
 
     def _on_tab_modified(self, tab: DocumentTab):
         idx = self.tabs.indexOf(tab)

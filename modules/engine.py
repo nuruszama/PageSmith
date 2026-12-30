@@ -30,7 +30,7 @@ TILE_SIZE = 512                      # fixed square tile size in device pixels
 MAX_TILE_PIXELS = 4_000_000          # hard safety cap for any single tile render
 MAX_DISPLAY_LISTS = 3                # LRU cap for cached DisplayLists (active + neighbors)
 TILE_CACHE_BYTES = 160 * 1024 * 1024 # 160 MB LRU cap for cached tile QPixmaps
-BASE_CACHE_LIMIT = 4                 # keep last 4 low-res page previews in RAM
+BASE_CACHE_LIMIT = 8                 # keep last 8 low-res page previews in RAM
 
 # Job priorities (lower runs first)
 PRIO_BASE = 0
@@ -49,6 +49,75 @@ def pixmap_to_qimage(pix: pymupdf.Pixmap, copy: bool = True) -> QImage:
     fmt = QImage.Format_RGBA8888 if pix.alpha else QImage.Format_RGB888
     img = QImage(pix.samples, pix.width, pix.height, pix.stride, fmt)
     return img.copy() if copy else img
+
+
+def compute_page_layout(page_sizes: list[tuple[float, float]],
+                        gap: float = 20.0) -> tuple[list[tuple[float, float]], float, float]:
+    """Compute centered vertical-stack origins (x, y) in PDF points for continuous scrolling."""
+    if not page_sizes:
+        return ([], 0.0, 0.0)
+    max_w = max(w for w, _ in page_sizes)
+    origins: list[tuple[float, float]] = []
+    y = gap
+    for w, h in page_sizes:
+        x = (max_w - w) * 0.5 + gap
+        origins.append((x, y))
+        y += h + gap
+    return (origins, max_w + gap * 2.0, y)
+
+
+def visible_page_range(origins: list[tuple[float, float]],
+                       page_sizes: list[tuple[float, float]],
+                       vy0: float, vy1: float) -> tuple[int, int]:
+    """Return inclusive (first, last) page indices overlapping vertical range [vy0, vy1]."""
+    n = len(origins)
+    if n == 0 or vy1 < vy0:
+        return (-1, -1)
+    lo, hi = 0, n - 1
+    first = n
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if origins[mid][1] + page_sizes[mid][1] >= vy0:
+            first = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    if first >= n or origins[first][1] > vy1:
+        return (-1, -1)
+    lo, hi = first, n - 1
+    last = first
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if origins[mid][1] <= vy1:
+            last = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return (first, last)
+
+
+def page_at_y(origins: list[tuple[float, float]],
+              page_sizes: list[tuple[float, float]],
+              cy: float) -> int:
+    """Return index of page containing scene y coordinate cy (or closest page across a gap)."""
+    n = len(origins)
+    if n == 0:
+        return 0
+    lo, hi = 0, n - 1
+    idx = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if origins[mid][1] <= cy:
+            idx = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if idx + 1 < n:
+        bottom = origins[idx][1] + page_sizes[idx][1]
+        if cy > bottom:
+            if origins[idx + 1][1] - cy < cy - bottom:
+                return idx + 1
+    return idx
 
 
 def compute_base_zoom(width: float, height: float, dpr: float = 1.0,
@@ -303,9 +372,20 @@ class PdfEngineWorker(QThread):
             self._cond.notify()
 
     def request_base(self, gen: int, page_index: int, zoom: float):
+        self.request_bases(gen, [(page_index, zoom)])
+
+    def request_bases(self, gen: int, specs: list[tuple[int, float]]):
+        """Queue low-res preview renders for visible pages + neighbors (in priority order)."""
         with self._cond:
+            if self._stop:
+                return
             self._base_gen = gen
-        self._push(PRIO_BASE, "base", (gen, page_index, zoom), replace_kind=True)
+            self._queue = [j for j in self._queue if j.kind != "base"]
+            for page_index, zoom in specs:
+                self._seq += 1
+                self._queue.append(_Job(PRIO_BASE, self._seq, "base", (gen, page_index, zoom)))
+            self._queue.sort()
+            self._cond.notify()
 
     def cancel_tiles(self, gen: int):
         with self._cond:
@@ -314,12 +394,18 @@ class PdfEngineWorker(QThread):
 
     def request_tiles(self, gen: int, page_index: int, zoom: float,
                       tiles: list[tuple[int, int, tuple[float, float, float, float]]]):
+        specs = [(page_index, zoom, tx, ty, rect) for tx, ty, rect in tiles]
+        self.request_tile_batch(gen, specs)
+
+    def request_tile_batch(self, gen: int,
+                           specs: list[tuple[int, float, int, int, tuple[float, float, float, float]]]):
+        """Queue HD tiles across one or more visible pages in a single latest-wins batch."""
         with self._cond:
             if self._stop:
                 return
             self._tile_gen = gen
             self._queue = [j for j in self._queue if j.kind != "tile"]
-            for tx, ty, rect in tiles:
+            for page_index, zoom, tx, ty, rect in specs:
                 self._seq += 1
                 self._queue.append(_Job(PRIO_TILE, self._seq, "tile",
                                         (gen, page_index, zoom, tx, ty, rect)))

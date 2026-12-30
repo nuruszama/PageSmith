@@ -6,40 +6,47 @@ import threading
 import time
 
 import pymupdf
-from PySide6.QtCore import Qt, QPointF, QRectF, QSize, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, QTimer, Qt, Signal,
+)
 from PySide6.QtGui import (
-    QImage, QPixmap, QPainter, QPainterPath, QPen, QColor, QBrush, QIcon, QFont,
-    QGuiApplication, QKeySequence, QShortcut
+    QBrush, QColor, QFont, QGuiApplication, QIcon, QImage, QKeySequence,
+    QPainter, QPainterPath, QPen, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
-    QWidget, QHBoxLayout, QSplitter, QListWidget, QListWidgetItem, QTreeWidget,
-    QTreeWidgetItem, QTabWidget, QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
-    QGraphicsRectItem, QGraphicsPathItem, QGraphicsSimpleTextItem, QInputDialog, QMenu
+    QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene,
+    QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QInputDialog, QListWidget,
+    QListWidgetItem, QMenu, QSplitter, QTabWidget, QTreeWidget, QTreeWidgetItem,
+    QWidget,
 )
 
 from modules.annotations import apply_edits
 from modules.engine import (
     BASE_CACHE_LIMIT, TILE_SIZE, PdfEngineWorker, TileCache, WordSpatialIndex,
-    compute_base_zoom, compute_visible_tiles, snap_tile_zoom
+    compute_base_zoom, compute_page_layout, compute_visible_tiles, page_at_y,
+    snap_tile_zoom, visible_page_range,
 )
 from modules.selection import (
-    extract_page_text, words_to_text, render_region, embedded_image
+    embedded_image, extract_page_text, render_region, words_to_text,
 )
 
 DRAW_TOOLS = ("text", "highlight", "rect", "line", "arrow", "ink", "image", "erase")
 THUMB_W, THUMB_H = 110, 145
+PAGE_GAP = 18.0              # vertical/horizontal gap around sheets in PDF points
+TEXT_CACHE_LIMIT = 6         # cached text layers + spatial indices for neighboring pages
 
 
 class PdfReaderCanvas(QGraphicsView):
+    """Virtualized continuous-scroll PDF canvas (1 scene unit = 1 PDF point)."""
     zoom_changed = Signal(float)
+    page_changed = Signal(int)        # emitted smoothly as user scrolls across page boundaries
     pending_changed = Signal()        # unsaved overlay edits added / removed
     doc_changed = Signal()            # an existing annotation was deleted in the document
     page_step_requested = Signal(int)
     message = Signal(str)
 
     def __init__(self, file_path: str, doc: pymupdf.Document, page_index: int = 0,
-                 doc_lock=None,
-                 engine: PdfEngineWorker | None = None):
+                 doc_lock=None, engine: PdfEngineWorker | None = None):
         super().__init__()
         self.file_path = file_path
         self.doc = doc
@@ -51,11 +58,16 @@ class PdfReaderCanvas(QGraphicsView):
 
         self.page_index = page_index
         self.target_zoom = 1.5
-        self.base_zoom = 1.5
+        self.base_zoom = 1.0          # legacy attr kept for compatibility (scene is 1:1 pt)
         self._view_rot = 0            # instant temporary view rotation (0/90/180/270)
         self.search_rects: list[pymupdf.Rect] = []
+        self._search_page: int = 0
+
         self._page_rects: list[pymupdf.Rect] = []
-        self.refresh_page_rects()
+        self._page_sizes: list[tuple[float, float]] = []
+        self._page_origins: list[tuple[float, float]] = []
+        self._scene_w = 0.0
+        self._scene_h = 0.0
 
         self.tool = "pan"
         self.style = {"color": (0.85, 0.1, 0.1), "size": 14, "width": 2.0, "image": ""}
@@ -66,19 +78,19 @@ class PdfReaderCanvas(QGraphicsView):
         self._text_gen = 0
         self._tile_cache = TileCache()
         self._base_cache: OrderedDict[tuple[int, float], QPixmap] = OrderedDict()
+        self._base_items: dict[int, tuple[float, QGraphicsPixmapItem]] = {}
         self._tile_items: dict[tuple, QGraphicsPixmapItem] = {}
         self._tile_active_zoom: float = 0.0
         self._tiles_missing: set[tuple] = set()
-        self._placeholder_item: QGraphicsRectItem | None = None
 
         self._press: QPointF | None = None
+        self._op_page: int = 0
         self._ink: list[QPointF] = []
         self._preview = None
-        self._last_page_flip = 0.0
 
-        # text / image selection state
-        self._text: dict | None = None        # {"words": [...], "images": [...]} for the current page
-        self._word_index: WordSpatialIndex | None = None
+        # Per-page text/image cache with spatial index for O(1) hover hit-testing
+        self._text_cache: OrderedDict[int, dict] = OrderedDict()
+        self._sel_page: int = 0
         self.sel_words: list[tuple] = []
         self.sel_images: list[dict] = []
         self._sel_items: list = []
@@ -87,6 +99,8 @@ class PdfReaderCanvas(QGraphicsView):
         self._sel_press = QPointF()
         self._midpan: QPointF | None = None
         self._closed = False
+        self._scroll_anim: QPropertyAnimation | None = None
+        self._in_layout_sync = False
 
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -103,14 +117,13 @@ class PdfReaderCanvas(QGraphicsView):
         self.setDragMode(QGraphicsView.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
-        self.setBackgroundBrush(QBrush(QColor("#181b20")))
+        self.setBackgroundBrush(QBrush(QColor("#15181d")))
 
-        self.base_pixmap_item: QGraphicsPixmapItem | None = None
         self._search_items: list = []
 
         self._sharpen_timer = QTimer(self)
         self._sharpen_timer.setSingleShot(True)
-        self._sharpen_timer.setInterval(60)
+        self._sharpen_timer.setInterval(55)
         self._sharpen_timer.timeout.connect(self.request_hd_viewport_tiles)
 
         self._smooth_timer = QTimer(self)
@@ -125,15 +138,23 @@ class PdfReaderCanvas(QGraphicsView):
         self.engine.tile_ready.connect(self._on_tile_ready)
         self.engine.text_ready.connect(self._on_text_ready)
 
+        self.refresh_page_rects()
         self.render_page_sync()
 
-    # ------------------------------------------------------------------ metadata helpers
+    # ------------------------------------------------------------------ geometry & layout
     def refresh_page_rects(self):
         with self.doc_lock:
             if self.doc is None or self.doc.is_closed:
                 self._page_rects = []
+                self._page_sizes = []
+                self._page_origins = []
+                self._scene_w = self._scene_h = 0.0
                 return
             self._page_rects = [pymupdf.Rect(self.doc[i].rect) for i in range(len(self.doc))]
+        self._page_sizes = [(max(1.0, r.width), max(1.0, r.height)) for r in self._page_rects]
+        self._page_origins, self._scene_w, self._scene_h = compute_page_layout(self._page_sizes, PAGE_GAP)
+        if self._page_rects:
+            self._scene.setSceneRect(0, 0, self._scene_w, self._scene_h)
 
     def page_rect(self, index: int | None = None) -> pymupdf.Rect:
         idx = self.page_index if index is None else index
@@ -141,18 +162,79 @@ class PdfReaderCanvas(QGraphicsView):
             return self._page_rects[idx]
         return pymupdf.Rect(0, 0, 595, 842)
 
+    def _page_origin(self, index: int) -> tuple[float, float]:
+        if 0 <= index < len(self._page_origins):
+            return self._page_origins[index]
+        return (0.0, 0.0)
+
+    def _page_at_scene_pt(self, scene_pt: QPointF) -> int:
+        if not self._page_origins:
+            return 0
+        return page_at_y(self._page_origins, self._page_sizes, scene_pt.y())
+
+    def _scene_to_page(self, scene_pt: QPointF, page_idx: int | None = None) -> tuple[int, float, float]:
+        pno = self._page_at_scene_pt(scene_pt) if page_idx is None else page_idx
+        ox, oy = self._page_origin(pno)
+        r = self.page_rect(pno)
+        x = min(max(scene_pt.x() - ox, r.x0), r.x1)
+        y = min(max(scene_pt.y() - oy, r.y0), r.y1)
+        return (pno, x, y)
+
+    def _page_pt(self, scene_pt: QPointF, page_idx: int | None = None) -> tuple[float, float]:
+        pno = self.page_index if page_idx is None else page_idx
+        ox, oy = self._page_origin(pno)
+        return (scene_pt.x() - ox, scene_pt.y() - oy)
+
+    def _page_to_scene(self, page_idx: int, x: float, y: float) -> QPointF:
+        ox, oy = self._page_origin(page_idx)
+        return QPointF(ox + x, oy + y)
+
     def _dpr(self) -> float:
         try:
             return max(1.0, float(self.devicePixelRatioF()))
         except Exception:
             return 1.0
 
-    def _needs_hd_tiles(self) -> bool:
-        return min(12.0, self.target_zoom) * self._dpr() > self.base_zoom * 1.05
+    def _page_base_zoom(self, page_idx: int) -> float:
+        r = self.page_rect(page_idx)
+        return compute_base_zoom(r.width, r.height, self._dpr())
+
+    def _visible_scene_rect(self) -> QRectF:
+        return self.mapToScene(self.viewport().rect()).boundingRect()
+
+    def _visible_pages(self) -> tuple[int, int]:
+        vis = self._visible_scene_rect()
+        return visible_page_range(self._page_origins, self._page_sizes, vis.top(), vis.bottom())
+
+    def _effective_render_zoom(self) -> float:
+        return snap_tile_zoom(min(12.0, self.target_zoom) * self._dpr())
+
+    def _page_needs_hd(self, page_idx: int) -> bool:
+        return min(12.0, self.target_zoom) * self._dpr() > self._page_base_zoom(page_idx) * 1.05
 
     def _restore_smooth_render(self):
         self.setRenderHint(QPainter.SmoothPixmapTransform, True)
         self.viewport().update()
+
+    # ------------------------------------------------------------------ paper backdrop & shadows
+    def drawBackground(self, painter: QPainter, rect: QRectF):
+        painter.fillRect(rect, QColor("#15181d"))
+        first, last = visible_page_range(self._page_origins, self._page_sizes, rect.top(), rect.bottom())
+        if first < 0:
+            return
+        inv_z = 1.0 / max(0.05, self.target_zoom)
+        sx, sy = 4.0 * inv_z, 5.0 * inv_z
+        shadow_brush = QBrush(QColor(0, 0, 0, 95))
+        paper_brush = QBrush(QColor("#ffffff"))
+        border_pen = QPen(QColor("#2d333b"), 0)   # cosmetic 1px border at every zoom
+
+        for i in range(first, last + 1):
+            ox, oy = self._page_origins[i]
+            w, h = self._page_sizes[i]
+            painter.fillRect(QRectF(ox + sx, oy + sy, w, h), shadow_brush)
+            painter.fillRect(QRectF(ox, oy, w, h), paper_brush)
+            painter.setPen(border_pen)
+            painter.drawRect(QRectF(ox, oy, w, h))
 
     # ------------------------------------------------------------------ cache invalidation
     def invalidate_page(self, page_index: int):
@@ -160,22 +242,27 @@ class PdfReaderCanvas(QGraphicsView):
         self._tile_cache.invalidate_page(page_index)
         for k in [k for k in self._base_cache if k[0] == page_index]:
             self._base_cache.pop(k, None)
-        if page_index == self.page_index:
-            self._text = None
-            self._word_index = None
+        old = self._base_items.pop(page_index, None)
+        if old is not None and old[1].scene():
+            self._scene.removeItem(old[1])
+        for k in [k for k in self._tile_items if k[0] == page_index]:
+            it = self._tile_items.pop(k)
+            if it.scene():
+                self._scene.removeItem(it)
+        self._text_cache.pop(page_index, None)
 
     def invalidate_all(self):
         self.engine.invalidate_all()
         self._tile_cache.clear()
         self._base_cache.clear()
-        self._text = None
-        self._word_index = None
+        self._text_cache.clear()
+        for _, it in self._base_items.values():
+            if it.scene():
+                self._scene.removeItem(it)
+        self._base_items.clear()
+        self._clear_tile_items()
 
     # ------------------------------------------------------------------ rendering
-    def _on_viewport_moved(self):
-        if self._needs_hd_tiles():
-            self._sharpen_timer.start()
-
     def _clear_tile_items(self):
         for it in self._tile_items.values():
             if it.scene():
@@ -185,118 +272,225 @@ class PdfReaderCanvas(QGraphicsView):
         self._tile_active_zoom = 0.0
 
     def _apply_view_transform(self):
-        ratio = self.target_zoom / max(1e-6, self.base_zoom)
         self.resetTransform()
-        self.scale(ratio, ratio)
+        self.scale(self.target_zoom, self.target_zoom)
         if self._view_rot:
             self.rotate(self._view_rot)
 
-    def _capture_view_center(self) -> tuple[float, float] | None:
-        sr = self._scene.sceneRect()
-        if sr.width() <= 0 or sr.height() <= 0:
+    def _stop_scroll_anim(self):
+        if self._scroll_anim is not None:
+            self._scroll_anim.stop()
+            self._scroll_anim = None
+
+    def _capture_view_center(self) -> QPointF | None:
+        if not self._page_rects:
             return None
+        return self.mapToScene(self.viewport().rect().center())
+
+    def _on_viewport_moved(self):
+        if self._closed or self._in_layout_sync or not self._page_rects:
+            return
         center = self.mapToScene(self.viewport().rect().center())
-        return (center.x() / sr.width(), center.y() / sr.height())
+        new_idx = page_at_y(self._page_origins, self._page_sizes, center.y())
+        if new_idx != self.page_index:
+            self.page_index = new_idx
+            self.page_changed.emit(new_idx)
+            if new_idx not in self._text_cache:
+                self._text_gen += 1
+                self.engine.request_text(self._text_gen, new_idx)
+        self._sync_visible_bases()
+        if any(self._page_needs_hd(p) for p in range(*self._visible_range_iter())):
+            self._sharpen_timer.start()
+
+    def _visible_range_iter(self) -> tuple[int, int]:
+        first, last = self._visible_pages()
+        if first < 0:
+            return (0, 0)
+        return (first, last + 1)
+
+    def _sync_visible_bases(self):
+        """Mount cached base pixmaps for visible pages, evict far pages, and prefetch neighbors."""
+        first, last = self._visible_pages()
+        if first < 0:
+            return
+        n = len(self._page_rects)
+        keep_lo = max(0, first - 1)
+        keep_hi = min(n - 1, last + 1)
+
+        # Unmount items far outside viewport
+        for pno in list(self._base_items.keys()):
+            if pno < keep_lo or pno > keep_hi:
+                _, it = self._base_items.pop(pno)
+                if it.scene():
+                    self._scene.removeItem(it)
+
+        # Order: visible pages first, then adjacent prefetch pages
+        order = list(range(first, last + 1))
+        if last + 1 < n:
+            order.append(last + 1)
+        if first - 1 >= 0:
+            order.append(first - 1)
+
+        missing_specs: list[tuple[int, float]] = []
+        for pno in order:
+            bz = round(self._page_base_zoom(pno), 4)
+            mounted = self._base_items.get(pno)
+            if mounted is not None and abs(mounted[0] - bz) < 1e-3:
+                continue
+            cached_pm = self._base_cache.get((pno, bz))
+            if cached_pm is not None:
+                self._base_cache.move_to_end((pno, bz))
+                self._mount_base(pno, bz, cached_pm)
+            else:
+                missing_specs.append((pno, bz))
+
+        if missing_specs:
+            self._base_gen += 1
+            self.engine.request_bases(self._base_gen, missing_specs)
+
+    def _mount_base(self, page_idx: int, bz: float, pm: QPixmap):
+        old = self._base_items.pop(page_idx, None)
+        if old is not None and old[1].scene():
+            self._scene.removeItem(old[1])
+        ox, oy = self._page_origin(page_idx)
+        item = QGraphicsPixmapItem(pm)
+        item.setPos(ox, oy)
+        item.setScale(1.0 / max(1e-6, bz))
+        item.setZValue(0)
+        self._scene.addItem(item)
+        self._base_items[page_idx] = (bz, item)
 
     def render_page_sync(self, keep_view: bool = False):
+        """Rebuild the continuous scene cleanly (preserving view center when keep_view=True)."""
         if not self._page_rects:
             return
         self.page_index = max(0, min(self.page_index, len(self._page_rects) - 1))
         prev_center = self._capture_view_center() if keep_view else None
 
-        self._base_gen += 1
-        self._tile_gen += 1
-        self._text_gen += 1
-        self.engine.cancel_tiles(self._tile_gen)
+        self._stop_scroll_anim()
+        self._in_layout_sync = True
+        try:
+            self._base_gen += 1
+            self._tile_gen += 1
+            self.engine.cancel_tiles(self._tile_gen)
 
-        # Detach cached QGraphicsItem pointers BEFORE scene.clear() destroys them in C++
-        for ed in self.pending:
-            ed.pop("_item", None)
+            # Detach cached QGraphicsItem pointers BEFORE scene.clear() destroys them in C++
+            for ed in self.pending:
+                ed.pop("_item", None)
 
-        self._scene.clear()
-        self.base_pixmap_item = None
-        self._placeholder_item = None
-        self._preview = None
-        self._tile_items = {}
-        self._tiles_missing = set()
-        self._tile_active_zoom = 0.0
-        self._search_items = []
-        self._sel_items = []
-        if not keep_view:
-            self.sel_words, self.sel_images, self._sel_mode = [], [], None
-            self._text = None
-            self._word_index = None
+            self._scene.clear()
+            self._scene.setSceneRect(0, 0, self._scene_w, self._scene_h)
+            self._base_items.clear()
+            self._tile_items.clear()
+            self._tiles_missing.clear()
+            self._tile_active_zoom = 0.0
+            self._preview = None
+            self._search_items = []
+            self._sel_items = []
+            if not keep_view:
+                self.sel_words, self.sel_images, self._sel_mode = [], [], None
 
-        r = self.page_rect(self.page_index)
-        self.base_zoom = compute_base_zoom(r.width, r.height, self._dpr())
-        w_scene, h_scene = r.width * self.base_zoom, r.height * self.base_zoom
-        self._scene.setSceneRect(0, 0, w_scene, h_scene)
-
-        cache_key = (self.page_index, round(self.base_zoom, 4))
-        cached_pm = self._base_cache.get(cache_key)
-        if cached_pm is not None:
-            self._base_cache.move_to_end(cache_key)
-            item = QGraphicsPixmapItem(cached_pm)
-            item.setZValue(0)
-            self._scene.addItem(item)
-            self.base_pixmap_item = item
-        else:
-            ph = QGraphicsRectItem(0, 0, w_scene, h_scene)
-            ph.setPen(Qt.NoPen)
-            ph.setBrush(QBrush(QColor("#ffffff")))
-            ph.setZValue(-1)
-            self._scene.addItem(ph)
-            self._placeholder_item = ph
-            self.engine.request_base(self._base_gen, self.page_index, self.base_zoom)
-
-        self._apply_view_transform()
-        if prev_center is not None:
-            self.centerOn(prev_center[0] * w_scene, prev_center[1] * h_scene)
+            self._apply_view_transform()
+            if prev_center is not None:
+                self.centerOn(prev_center)
+            else:
+                self._jump_to_page_top(self.page_index)
+        finally:
+            self._in_layout_sync = False
 
         self._redraw_overlays()
         if keep_view and (self.sel_words or self.sel_images):
             self._draw_selection()
+        self._sync_visible_bases()
         self.zoom_changed.emit(self.target_zoom)
+        self._sharpen_timer.start()
+        if self.page_index not in self._text_cache:
+            self._text_gen += 1
+            self.engine.request_text(self._text_gen, self.page_index)
 
-        if self._needs_hd_tiles():
-            self._sharpen_timer.start()
-        if self._text is None:
-            QTimer.singleShot(120, lambda t=self._text_gen: self._start_text_extract(t))
+    def _jump_to_page_top(self, index: int):
+        if not self._page_origins:
+            return
+        ox, oy = self._page_origin(index)
+        w, _ = self._page_sizes[index]
+        # Place page top cleanly near the top of the viewport
+        vh_pt = self.viewport().height() / max(0.05, self.target_zoom)
+        target_y = oy + min(self._page_sizes[index][1] * 0.5, vh_pt * 0.5) - PAGE_GAP * 0.5
+        self.centerOn(ox + w * 0.5, target_y)
+
+    def scroll_to_page(self, index: int, animate: bool = True):
+        """Fluently scroll to target page (ease-out animation for nearby pages, instant if far)."""
+        if not self._page_origins:
+            return
+        index = max(0, min(index, len(self._page_origins) - 1))
+        prev = self.page_index
+        self.page_index = index
+        self._stop_scroll_anim()
+
+        ox, oy = self._page_origin(index)
+        w, _ = self._page_sizes[index]
+        bar = self.verticalScrollBar()
+
+        # Compute exact target vertical scrollbar value so page top aligns with top of viewport
+        if self._view_rot == 0:
+            target_val = int(round((oy - PAGE_GAP * 0.5) * self.target_zoom))
+            target_val = max(bar.minimum(), min(bar.maximum(), target_val))
+            dist = abs(target_val - bar.value())
+            # Center horizontally on the target page immediately
+            self.horizontalScrollBar().setValue(
+                max(self.horizontalScrollBar().minimum(),
+                    min(self.horizontalScrollBar().maximum(),
+                        int(round((ox + w * 0.5) * self.target_zoom - self.viewport().width() * 0.5))))
+            )
+            if animate and 2 < dist and abs(index - prev) <= 3:
+                anim = QPropertyAnimation(bar, b"value", self)
+                anim.setDuration(190)
+                anim.setStartValue(bar.value())
+                anim.setEndValue(target_val)
+                anim.setEasingCurve(QEasingCurve.OutCubic)
+                self._scroll_anim = anim
+                anim.start()
+            else:
+                bar.setValue(target_val)
+        else:
+            self._jump_to_page_top(index)
+
+        self._sync_visible_bases()
+        self._sharpen_timer.start()
+        if index not in self._text_cache:
+            self._text_gen += 1
+            self.engine.request_text(self._text_gen, index)
 
     def _on_base_ready(self, gen: int, page_idx: int, bz: float, img: QImage):
-        if self._closed or gen != self._base_gen or page_idx != self.page_index:
+        if self._closed or gen != self._base_gen or not (0 <= page_idx < len(self._page_rects)):
             return
         pm = QPixmap.fromImage(img)
-        cache_key = (page_idx, round(bz, 4))
-        self._base_cache[cache_key] = pm
-        self._base_cache.move_to_end(cache_key)
+        key = (page_idx, round(bz, 4))
+        self._base_cache[key] = pm
+        self._base_cache.move_to_end(key)
         while len(self._base_cache) > BASE_CACHE_LIMIT:
             self._base_cache.popitem(last=False)
 
-        if self.base_pixmap_item is not None and self.base_pixmap_item.scene():
-            self._scene.removeItem(self.base_pixmap_item)
-        item = QGraphicsPixmapItem(pm)
-        item.setZValue(0)
-        self._scene.addItem(item)
-        self.base_pixmap_item = item
-        if self._placeholder_item is not None and self._placeholder_item.scene():
-            self._scene.removeItem(self._placeholder_item)
-            self._placeholder_item = None
-
-        if self._needs_hd_tiles():
-            self._sharpen_timer.start()
+        first, last = self._visible_pages()
+        if first >= 0 and max(0, first - 1) <= page_idx <= min(len(self._page_rects) - 1, last + 1):
+            self._mount_base(page_idx, round(bz, 4), pm)
+            if first <= page_idx <= last and self._page_needs_hd(page_idx):
+                self._sharpen_timer.start()
 
     def set_zoom_smooth(self, new_zoom: float):
         new_zoom = max(0.05, min(12.0, new_zoom))
         if abs(new_zoom - self.target_zoom) < 1e-4:
             return
+        self._stop_scroll_anim()
         factor = new_zoom / self.target_zoom
         self.target_zoom = new_zoom
         self.setRenderHint(QPainter.SmoothPixmapTransform, False)
         self.scale(factor, factor)
         self._smooth_timer.start()
         self.zoom_changed.emit(self.target_zoom)
-        if self._needs_hd_tiles():
+        self._sync_visible_bases()
+        first, last = self._visible_pages()
+        if first >= 0 and any(self._page_needs_hd(p) for p in range(first, last + 1)):
             self._sharpen_timer.start()
         else:
             self._tile_gen += 1
@@ -305,90 +499,92 @@ class PdfReaderCanvas(QGraphicsView):
 
     def rotate_view(self, delta: int = 90):
         """Rotate view instantly in memory without mutating the PDF file."""
+        self._stop_scroll_anim()
         self._view_rot = (self._view_rot + delta) % 360
         center = self._capture_view_center()
         self._apply_view_transform()
         if center is not None:
-            sr = self._scene.sceneRect()
-            self.centerOn(center[0] * sr.width(), center[1] * sr.height())
-        if self._needs_hd_tiles():
-            self._sharpen_timer.start()
+            self.centerOn(center)
+        self._sync_visible_bases()
+        self._sharpen_timer.start()
 
-    def scroll_to_rect(self, rect: pymupdf.Rect):
-        bz = self.base_zoom
-        self.centerOn(((rect.x0 + rect.x1) * 0.5) * bz, ((rect.y0 + rect.y1) * 0.5) * bz)
+    def scroll_to_rect(self, rect: pymupdf.Rect, page_idx: int | None = None):
+        pno = self.page_index if page_idx is None else page_idx
+        ox, oy = self._page_origin(pno)
+        self.centerOn(ox + (rect.x0 + rect.x1) * 0.5, oy + (rect.y0 + rect.y1) * 0.5)
 
-    def _mount_tile(self, key: tuple, pm: QPixmap, render_z: float, clip: pymupdf.Rect, z_val: float = 1.0):
+    def _mount_tile(self, key: tuple, pm: QPixmap, render_z: float,
+                    clip: pymupdf.Rect, z_val: float = 1.0):
         existing = self._tile_items.get(key)
         if existing is not None:
             existing.setZValue(z_val)
             return
+        pno = key[0]
+        ox, oy = self._page_origin(pno)
         item = QGraphicsPixmapItem(pm)
         item.setZValue(z_val)
-        item.setPos(clip.x0 * self.base_zoom, clip.y0 * self.base_zoom)
-        item.setScale(self.base_zoom / render_z)
+        item.setPos(ox + clip.x0, oy + clip.y0)
+        item.setScale(1.0 / render_z)
         self._scene.addItem(item)
         self._tile_items[key] = item
 
     def request_hd_viewport_tiles(self):
         if self._closed or not self._page_rects:
             return
-        if not self._needs_hd_tiles():
+        first, last = self._visible_pages()
+        if first < 0:
             self._clear_tile_items()
             return
 
-        render_z = snap_tile_zoom(min(12.0, self.target_zoom) * self._dpr())
-        visible = self.mapToScene(self.viewport().rect()).boundingRect()
-        inv = 1.0 / max(1e-6, self.base_zoom)
-        pr = self.page_rect(self.page_index)
-        tiles = compute_visible_tiles(
-            (visible.left() * inv, visible.top() * inv, visible.right() * inv, visible.bottom() * inv),
-            (pr.x0, pr.y0, pr.x1, pr.y1),
-            render_z,
-            TILE_SIZE,
-        )
-        if not tiles:
-            return
+        render_z = self._effective_render_zoom()
+        vis = self._visible_scene_rect()
+        needed_keys = set()
+        missing_specs = []
+        self._tiles_missing = set()
+
+        for pno in range(first, last + 1):
+            if not self._page_needs_hd(pno):
+                continue
+            ox, oy = self._page_origin(pno)
+            pr = self.page_rect(pno)
+            local_vis = (vis.left() - ox, vis.top() - oy, vis.right() - ox, vis.bottom() - oy)
+            tiles = compute_visible_tiles(local_vis, (pr.x0, pr.y0, pr.x1, pr.y1), render_z, TILE_SIZE)
+            for tx, ty, rect in tiles:
+                key = (pno, render_z, tx, ty)
+                needed_keys.add(key)
+                if key in self._tile_items:
+                    self._tile_items[key].setZValue(1.0)
+                    continue
+                cached = self._tile_cache.get(key)
+                if cached is not None:
+                    pm, rz, clip = cached
+                    self._mount_tile(key, pm, rz, clip, z_val=1.0)
+                else:
+                    self._tiles_missing.add(key)
+                    missing_specs.append((pno, render_z, tx, ty, rect))
 
         self._tile_gen += 1
         self._tile_active_zoom = render_z
-        needed_keys = set()
-        missing = []
-        self._tiles_missing = set()
 
-        for tx, ty, rect in tiles:
-            key = (self.page_index, render_z, tx, ty)
-            needed_keys.add(key)
-            if key in self._tile_items:
-                self._tile_items[key].setZValue(1.0)
-                continue
-            cached = self._tile_cache.get(key)
-            if cached is not None:
-                pm, rz, clip = cached
-                self._mount_tile(key, pm, rz, clip, z_val=1.0)
-            else:
-                self._tiles_missing.add(key)
-                missing.append((tx, ty, rect))
-
-        # Drop offscreen tiles at the current zoom; demote older zoom tiles as interim backdrop
+        # Drop offscreen tiles at current zoom; demote older zoom tiles as interim backdrop
         for k in list(self._tile_items.keys()):
             if k in needed_keys:
                 continue
-            if k[1] == render_z or not missing:
+            if k[1] == render_z or not missing_specs:
                 it = self._tile_items.pop(k)
                 if it.scene():
                     self._scene.removeItem(it)
             else:
                 self._tile_items[k].setZValue(0.5)
 
-        if missing:
-            self.engine.request_tiles(self._tile_gen, self.page_index, render_z, missing)
+        if missing_specs:
+            self.engine.request_tile_batch(self._tile_gen, missing_specs)
         else:
             self.engine.cancel_tiles(self._tile_gen)
 
     def _on_tile_ready(self, gen: int, page_idx: int, zoom_key: float,
                        render_z: float, tx: int, ty: int, clip: pymupdf.Rect, img: QImage):
-        if self._closed or gen != self._tile_gen or page_idx != self.page_index:
+        if self._closed or gen != self._tile_gen:
             return
         pm = QPixmap.fromImage(img)
         key = (page_idx, zoom_key, tx, ty)
@@ -397,7 +593,6 @@ class PdfReaderCanvas(QGraphicsView):
         self._tiles_missing.discard(key)
 
         if not self._tiles_missing:
-            # Remove older-zoom backdrop tiles now that the current view is crisp
             for k in list(self._tile_items.keys()):
                 if k[1] != self._tile_active_zoom:
                     it = self._tile_items.pop(k)
@@ -406,46 +601,62 @@ class PdfReaderCanvas(QGraphicsView):
 
     def shutdown(self):
         self._closed = True
+        self._stop_scroll_anim()
         self._sharpen_timer.stop()
         self._smooth_timer.stop()
         if self._owns_engine:
             self.engine.stop()
 
     # ------------------------------------------------------------------ overlays
-    def _redraw_overlays(self):
+    def _draw_search_highlights(self):
         for it in self._search_items:
             if it.scene():
                 self._scene.removeItem(it)
         self._search_items = []
-        bz = self.base_zoom
-        for r in self.search_rects:
-            hl = QGraphicsRectItem(QRectF(r.x0 * bz, r.y0 * bz, r.width * bz, r.height * bz))
-            hl.setPen(QPen(QColor(255, 165, 0), 2))
-            hl.setBrush(QBrush(QColor(255, 230, 0, 100)))
-            hl.setZValue(10)
-            self._scene.addItem(hl)
-            self._search_items.append(hl)
+        if self.search_rects:
+            ox, oy = self._page_origin(self._search_page)
+            pen = QPen(QColor(255, 165, 0), 0)
+            brush = QBrush(QColor(255, 230, 0, 100))
+            for r in self.search_rects:
+                hl = QGraphicsRectItem(QRectF(ox + r.x0, oy + r.y0, r.width, r.height))
+                hl.setPen(pen)
+                hl.setBrush(brush)
+                hl.setZValue(10)
+                self._scene.addItem(hl)
+                self._search_items.append(hl)
+
+    def _redraw_overlays(self):
+        self._draw_search_highlights()
         for ed in self.pending:
-            if ed["page"] == self.page_index:
-                self._add_edit_item(ed)
+            old = ed.pop("_item", None)
+            if old is not None:
+                try:
+                    if old.scene():
+                        self._scene.removeItem(old)
+                except RuntimeError:
+                    pass
+            self._add_edit_item(ed)
 
     def _add_edit_item(self, ed: dict):
-        bz = self.base_zoom
+        pno = ed["page"]
+        if not (0 <= pno < len(self._page_origins)):
+            return
+        ox, oy = self._page_origin(pno)
         col = QColor.fromRgbF(*ed["color"])
-        P = [QPointF(x * bz, y * bz) for x, y in ed["pts"]]
-        pen = QPen(col, ed.get("width", 2) * bz, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        P = [QPointF(ox + x, oy + y) for x, y in ed["pts"]]
+        pen = QPen(col, ed.get("width", 2), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         kind = ed["kind"]
         if kind == "text":
             item = QGraphicsSimpleTextItem(ed["text"])
             f = QFont("Helvetica")
-            f.setPixelSize(max(4, int(ed["size"] * bz)))
+            f.setPointSizeF(max(4.0, float(ed["size"])))
             item.setFont(f)
             item.setBrush(col)
-            item.setPos(P[0] + QPointF(2 * bz, 2 * bz))
+            item.setPos(P[0] + QPointF(2, 2))
         elif kind == "highlight":
             path = QPainterPath()
             for x0, y0, x1, y1 in ed["rects"]:
-                path.addRect(QRectF(x0 * bz, y0 * bz, (x1 - x0) * bz, (y1 - y0) * bz))
+                path.addRect(QRectF(ox + x0, oy + y0, x1 - x0, y1 - y0))
             item = QGraphicsPathItem(path)
             item.setPen(Qt.NoPen)
             item.setBrush(QColor(255, 235, 0, 110))
@@ -453,8 +664,9 @@ class PdfReaderCanvas(QGraphicsView):
             r = QRectF(P[0], P[1]).normalized()
             if kind == "image":
                 item = QGraphicsPixmapItem(QPixmap(ed["image_path"]).scaled(
-                    max(1, int(r.width())), max(1, int(r.height())),
+                    max(1, int(r.width() * 2)), max(1, int(r.height() * 2)),
                     Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                item.setScale(0.5)
                 item.setPos(r.topLeft())
             else:
                 item = QGraphicsRectItem(r)
@@ -470,7 +682,7 @@ class PdfReaderCanvas(QGraphicsView):
                 d = P[0] - P[1]
                 n = (d.x() ** 2 + d.y() ** 2) ** 0.5 or 1.0
                 ux, uy = d.x() / n, d.y() / n
-                head = max(8 * bz, ed["width"] * 4 * bz)
+                head = max(8.0, ed["width"] * 4.0)
                 for sgn in (1, -1):
                     path.moveTo(P[1])
                     path.lineTo(P[1] + QPointF((ux * 0.866 - sgn * uy * 0.5) * head,
@@ -505,9 +717,9 @@ class PdfReaderCanvas(QGraphicsView):
                     self._scene.removeItem(it)
             except RuntimeError:
                 pass
-        if ed["page"] != self.page_index:
-            self.page_index = ed["page"]
-            self.render_page_sync()
+        first, last = self._visible_pages()
+        if first >= 0 and not (first <= ed["page"] <= last):
+            self.scroll_to_page(ed["page"], animate=True)
         self.pending_changed.emit()
         return True
 
@@ -528,67 +740,67 @@ class PdfReaderCanvas(QGraphicsView):
         else:
             self.setDragMode(QGraphicsView.NoDrag)
             self.viewport().setCursor(Qt.IBeamCursor if tool == "select" else Qt.CrossCursor)
-            if tool not in ("select",):
+            if tool != "select":
                 self.clear_selection()
 
-    def _to_page(self, scene_pt: QPointF) -> tuple[float, float]:
-        r = self.page_rect(self.page_index)
-        x = min(max(scene_pt.x() / self.base_zoom, r.x0), r.x1)
-        y = min(max(scene_pt.y() / self.base_zoom, r.y0), r.y1)
-        return (x, y)
-
-    def _edit(self, kind, pts, **extra) -> dict:
-        ed = {"kind": kind, "page": self.page_index, "pts": pts,
+    def _edit(self, kind, page_idx: int, pts, **extra) -> dict:
+        ed = {"kind": kind, "page": page_idx, "pts": pts,
               "color": tuple(self.style["color"]), "size": self.style["size"],
               "width": self.style["width"]}
         ed.update(extra)
         return ed
 
     # ------------------------------------------------------------------ text / image selection
-    def _set_text_data(self, result: dict):
-        self._text = result
-        self._word_index = WordSpatialIndex(result["words"])
+    def _store_text_data(self, page_idx: int, result: dict) -> dict:
+        entry = {
+            "words": result["words"],
+            "images": result["images"],
+            "index": WordSpatialIndex(result["words"]),
+        }
+        self._text_cache[page_idx] = entry
+        self._text_cache.move_to_end(page_idx)
+        while len(self._text_cache) > TEXT_CACHE_LIMIT:
+            self._text_cache.popitem(last=False)
+        return entry
 
-    def _start_text_extract(self, gen: int):
-        if self._closed or gen != self._text_gen or self._text is not None or not self._page_rects:
-            return
-        self.engine.request_text(gen, self.page_index)
+    def _on_text_ready(self, _gen: int, page_idx: int, result: dict):
+        if page_idx not in self._text_cache:
+            self._store_text_data(page_idx, result)
 
-    def _on_text_ready(self, gen: int, page_idx: int, result: dict):
-        if gen == self._text_gen and page_idx == self.page_index and self._text is None:
-            self._set_text_data(result)
+    def _ensure_text(self, page_idx: int | None = None) -> dict:
+        pno = self.page_index if page_idx is None else page_idx
+        cached = self._text_cache.get(pno)
+        if cached is not None:
+            self._text_cache.move_to_end(pno)
+            return cached
+        with self.doc_lock:
+            result = extract_page_text(self.doc[pno])
+        return self._store_text_data(pno, result)
 
-    def _ensure_text(self) -> dict:
-        """Text layer of the current page (computes synchronously if the background read isn't done)."""
-        if self._text is None:
-            with self.doc_lock:
-                self._set_text_data(extract_page_text(self.doc[self.page_index]))
-        return self._text
-
-    def _page_pt(self, scene_pt: QPointF) -> tuple[float, float]:
-        return scene_pt.x() / self.base_zoom, scene_pt.y() / self.base_zoom
-
-    def _word_at(self, scene_pt: QPointF) -> int | None:
-        if self._word_index is None:
+    def _word_at(self, scene_pt: QPointF) -> tuple[int, int] | None:
+        pno = self._page_at_scene_pt(scene_pt)
+        entry = self._text_cache.get(pno)
+        if entry is None:
             return None
-        x, y = self._page_pt(scene_pt)
-        return self._word_index.word_at(x, y)
+        x, y = self._page_pt(scene_pt, pno)
+        idx = entry["index"].word_at(x, y)
+        return (pno, idx) if idx is not None else None
 
-    def _nearest_word(self, scene_pt: QPointF) -> int | None:
-        self._ensure_text()
-        if self._word_index is None:
-            return None
-        x, y = self._page_pt(scene_pt)
-        return self._word_index.nearest_word(x, y)
+    def _nearest_word(self, scene_pt: QPointF, page_idx: int) -> int | None:
+        entry = self._ensure_text(page_idx)
+        x, y = self._page_pt(scene_pt, page_idx)
+        return entry["index"].nearest_word(x, y)
 
-    def _set_selection(self, words=None, images=None):
+    def _set_selection(self, page_idx: int | None = None, words=None, images=None):
+        self._sel_page = self.page_index if page_idx is None else page_idx
         self.sel_words = words or []
         self.sel_images = images or []
         self._draw_selection()
 
-    def _set_flow_selection(self, a: int, b: int):
+    def _set_flow_selection(self, page_idx: int, a: int, b: int):
+        words = self._ensure_text(page_idx)["words"]
         lo, hi = min(a, b), max(a, b)
-        self._set_selection(words=self._text["words"][lo:hi + 1])
+        self._set_selection(page_idx=page_idx, words=words[lo:hi + 1])
 
     def clear_selection(self):
         if self.sel_words or self.sel_images:
@@ -599,11 +811,11 @@ class PdfReaderCanvas(QGraphicsView):
             if it.scene():
                 self._scene.removeItem(it)
         self._sel_items = []
-        bz = self.base_zoom
+        ox, oy = self._page_origin(self._sel_page)
         if self.sel_words:
             path = QPainterPath()
             for w in self.sel_words:
-                path.addRect(QRectF(w[0] * bz, w[1] * bz, (w[2] - w[0]) * bz, (w[3] - w[1]) * bz))
+                path.addRect(QRectF(ox + w[0], oy + w[1], w[2] - w[0], w[3] - w[1]))
             item = QGraphicsPathItem(path)
             item.setPen(Qt.NoPen)
             item.setBrush(QColor(60, 140, 255, 95))
@@ -612,8 +824,8 @@ class PdfReaderCanvas(QGraphicsView):
             self._sel_items.append(item)
         for im in self.sel_images:
             x0, y0, x1, y1 = im["bbox"]
-            item = QGraphicsRectItem(QRectF(x0 * bz, y0 * bz, (x1 - x0) * bz, (y1 - y0) * bz))
-            item.setPen(QPen(QColor(60, 140, 255), 2, Qt.DashLine))
+            item = QGraphicsRectItem(QRectF(ox + x0, oy + y0, x1 - x0, y1 - y0))
+            item.setPen(QPen(QColor(60, 140, 255), 0, Qt.DashLine))
             item.setBrush(QColor(60, 140, 255, 40))
             item.setZValue(15)
             self._scene.addItem(item)
@@ -622,11 +834,11 @@ class PdfReaderCanvas(QGraphicsView):
     def select_all_text(self):
         if self.tool not in ("pan", "select"):
             return
-        words = self._ensure_text()["words"]
+        words = self._ensure_text(self.page_index)["words"]
         if not words:
             self.message.emit("This page has no selectable text (it may be a scanned image).")
             return
-        self._set_selection(words=list(words))
+        self._set_selection(page_idx=self.page_index, words=list(words))
         self.message.emit(f"Selected {len(words)} words — press Ctrl+C to copy.")
 
     def copy_selection(self):
@@ -638,26 +850,27 @@ class PdfReaderCanvas(QGraphicsView):
         elif self.sel_images:
             im = self.sel_images[0]
             with self.doc_lock:
-                page = self.doc[self.page_index]
+                page = self.doc[self._sel_page]
                 img = embedded_image(self.doc, page, im["xref"], im["bbox"])
             cb.setImage(img)
             self.message.emit(f"Copied image ({img.width()}×{img.height()} px) to the clipboard.")
         else:
             self.message.emit("Nothing selected. Drag over text (or use the Select tool for images).")
 
-    def copy_region_image(self, rect: pymupdf.Rect, dpi: int = 300):
+    def copy_region_image(self, page_idx: int, rect: pymupdf.Rect, dpi: int = 300):
         with self.doc_lock:
-            img = render_region(self.doc[self.page_index], rect, dpi)
+            img = render_region(self.doc[page_idx], rect, dpi)
         QGuiApplication.clipboard().setImage(img)
         self.message.emit(f"Copied region as image ({img.width()}×{img.height()} px) to the clipboard.")
 
-    def _images_at(self, a, b) -> list[dict]:
+    def _images_at(self, page_idx: int, a, b) -> list[dict]:
         r = pymupdf.Rect(a, b).normalize()
-        if r.width < 3 and r.height < 3:               # click: topmost image under the point
-            hit = [im for im in self._ensure_text()["images"]
+        images = self._ensure_text(page_idx)["images"]
+        if r.width < 3 and r.height < 3:
+            hit = [im for im in images
                    if im["bbox"][0] <= a[0] <= im["bbox"][2] and im["bbox"][1] <= a[1] <= im["bbox"][3]]
             return hit[-1:]
-        return [im for im in self._ensure_text()["images"] if r.intersects(pymupdf.Rect(im["bbox"]))]
+        return [im for im in images if r.intersects(pymupdf.Rect(im["bbox"]))]
 
     def contextMenuEvent(self, e):
         if self.tool not in ("pan", "select"):
@@ -674,13 +887,14 @@ class PdfReaderCanvas(QGraphicsView):
         elif chosen is a_all:
             self.select_all_text()
         elif chosen is a_page:
-            self.copy_region_image(self.page_rect(self.page_index), 200)
+            self.copy_region_image(self.page_index, self.page_rect(self.page_index), 200)
         elif chosen is a_none:
             self.clear_selection()
 
     # ------------------------------------------------------------------ mouse
     def mousePressEvent(self, e):
         self.setFocus()
+        self._stop_scroll_anim()
         if e.button() == Qt.MiddleButton:                    # middle-drag pans in every tool
             self._midpan = e.position()
             self.viewport().setCursor(Qt.ClosedHandCursor)
@@ -690,30 +904,35 @@ class PdfReaderCanvas(QGraphicsView):
             return super().mousePressEvent(e)
         pos = self.mapToScene(e.position().toPoint())
         if self.tool == "pan":
-            idx = self._word_at(pos)
-            if idx is not None:                              # drag on text = select it; elsewhere = pan
-                self._sel_mode, self._sel_anchor, self._sel_press = "pending", idx, pos
+            hit = self._word_at(pos)
+            if hit is not None:                              # drag on text = select it; elsewhere = pan
+                self._sel_page, self._sel_anchor = hit
+                self._sel_mode, self._sel_press = "pending", pos
                 e.accept()
                 return
             self.clear_selection()
             return super().mousePressEvent(e)
         self._press = pos
+        self._op_page = self._page_at_scene_pt(pos)
         self._ink = [pos]
         if self.tool == "select":
             self.clear_selection()
-            self._ensure_text()
+            self._ensure_text(self._op_page)
         e.accept()
 
     def mouseDoubleClickEvent(self, e):
         if e.button() == Qt.LeftButton and self.tool in ("pan", "select"):
             pos = self.mapToScene(e.position().toPoint())
+            pno = self._page_at_scene_pt(pos)
             if self.tool == "select":
-                self._ensure_text()
-            idx = self._word_at(pos)
-            if idx is not None:
+                self._ensure_text(pno)
+            hit = self._word_at(pos)
+            if hit is not None:
+                pno, idx = hit
                 self._sel_mode = None
                 self._press = None
-                self._set_selection(words=[self._text["words"][idx]])
+                words = self._text_cache[pno]["words"]
+                self._set_selection(page_idx=pno, words=[words[idx]])
                 e.accept()
                 return
         super().mouseDoubleClickEvent(e)
@@ -732,13 +951,13 @@ class PdfReaderCanvas(QGraphicsView):
                 if abs(cur.x() - self._sel_press.x()) + abs(cur.y() - self._sel_press.y()) < 4:
                     return
                 self._sel_mode = "flow"
-            idx = self._nearest_word(cur)
+            idx = self._nearest_word(cur, self._sel_page)
             if idx is not None:
-                self._set_flow_selection(self._sel_anchor, idx)
+                self._set_flow_selection(self._sel_page, self._sel_anchor, idx)
             e.accept()
             return
         if self.tool == "pan" or self._press is None:
-            if self.tool == "pan" and not (e.buttons() & Qt.LeftButton) and self._word_index is not None:
+            if self.tool == "pan" and not (e.buttons() & Qt.LeftButton):
                 over = self._word_at(self.mapToScene(e.position().toPoint())) is not None
                 self.viewport().setCursor(Qt.IBeamCursor if over else Qt.OpenHandCursor)
             return super().mouseMoveEvent(e)
@@ -753,15 +972,14 @@ class PdfReaderCanvas(QGraphicsView):
         if self._preview is not None:
             self._scene.removeItem(self._preview)
             self._preview = None
-        bz = self.base_zoom
-        pen = QPen(QColor.fromRgbF(*self.style["color"]), self.style["width"] * bz)
+        pen = QPen(QColor.fromRgbF(*self.style["color"]), self.style["width"])
         if self.tool in ("highlight", "rect", "select", "snapshot"):
             item = QGraphicsRectItem(QRectF(self._press, cur).normalized())
             if self.tool == "highlight":
-                item.setPen(QPen(QColor(230, 160, 0), 1, Qt.DashLine))
+                item.setPen(QPen(QColor(230, 160, 0), 0, Qt.DashLine))
                 item.setBrush(QColor(255, 235, 0, 70))
             elif self.tool in ("select", "snapshot"):
-                item.setPen(QPen(QColor(60, 140, 255), 1, Qt.DashLine))
+                item.setPen(QPen(QColor(60, 140, 255), 0, Qt.DashLine))
                 item.setBrush(QColor(60, 140, 255, 40))
             else:
                 item.setPen(pen)
@@ -781,7 +999,7 @@ class PdfReaderCanvas(QGraphicsView):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MiddleButton and self._midpan is not None:
             self._midpan = None
-            self.set_tool(self.tool)                         # restore the tool's cursor
+            self.set_tool(self.tool)
             e.accept()
             return
         if self._sel_mode is not None:
@@ -789,7 +1007,7 @@ class PdfReaderCanvas(QGraphicsView):
             self._sel_mode = None
             if was_flow and self.sel_words:
                 cb = QGuiApplication.clipboard()
-                if cb.supportsSelection():                   # X11/Wayland middle-click paste
+                if cb.supportsSelection():
                     cb.setText(words_to_text(self.sel_words), cb.Mode.Selection)
                 self.message.emit(f"{len(self.sel_words)} word(s) selected — Ctrl+C to copy.")
             e.accept()
@@ -797,58 +1015,62 @@ class PdfReaderCanvas(QGraphicsView):
         if self.tool == "pan" or self._press is None:
             return super().mouseReleaseEvent(e)
         start, end = self._press, self.mapToScene(e.position().toPoint())
+        pno = self._op_page
         self._press = None
         if self._preview is not None:
             self._scene.removeItem(self._preview)
             self._preview = None
         e.accept()
-        a, b = self._to_page(start), self._to_page(end)
-        moved = abs(b[0] - a[0]) + abs(b[1] - a[1]) > 3
+        _, ax, ay = self._scene_to_page(start, pno)
+        _, bx, by = self._scene_to_page(end, pno)
+        a, b = (ax, ay), (bx, by)
+        moved = abs(bx - ax) + abs(by - ay) > 3
 
         t = self.tool
         if t == "select":
-            self._finish_marquee(a, b, moved)
+            self._finish_marquee(pno, a, b, moved)
         elif t == "snapshot":
             if moved:
-                self.copy_region_image(pymupdf.Rect(a, b).normalize())
+                self.copy_region_image(pno, pymupdf.Rect(a, b).normalize())
         elif t == "text":
-            self._place_text(a)
+            self._place_text(pno, a)
         elif t == "image":
-            self._place_image(a)
+            self._place_image(pno, a)
         elif t == "erase":
-            self._erase_at(a)
+            self._erase_at(pno, a)
         elif t == "highlight" and moved:
-            self._make_highlight(a, b)
+            self._make_highlight(pno, a, b)
         elif t in ("rect", "line", "arrow") and moved:
-            self.add_edit(self._edit(t, [a, b]))
+            self.add_edit(self._edit(t, pno, [a, b]))
         elif t == "ink" and len(self._ink) > 1:
-            self.add_edit(self._edit("ink", [self._to_page(p) for p in self._ink]))
+            pts = [self._scene_to_page(p, pno)[1:] for p in self._ink]
+            self.add_edit(self._edit("ink", pno, pts))
         self._ink = []
 
-    def _finish_marquee(self, a, b, moved: bool):
-        words = self._ensure_text()["words"]
+    def _finish_marquee(self, page_idx: int, a, b, moved: bool):
+        words = self._ensure_text(page_idx)["words"]
         if moved:
             r = pymupdf.Rect(a, b).normalize()
             picked = [w for w in words
                       if r.x0 <= (w[0] + w[2]) / 2 <= r.x1 and r.y0 <= (w[1] + w[3]) / 2 <= r.y1]
             if picked:
-                self._set_selection(words=picked)
+                self._set_selection(page_idx=page_idx, words=picked)
                 self.message.emit(f"{len(picked)} word(s) selected — Ctrl+C to copy.")
                 return
-        imgs = self._images_at(a, b)
+        imgs = self._images_at(page_idx, a, b)
         if imgs:
-            self._set_selection(images=imgs)
+            self._set_selection(page_idx=page_idx, images=imgs)
             self.message.emit("Image selected — Ctrl+C to copy it.")
         else:
             self.clear_selection()
             self.message.emit("Nothing selectable there. Use the Snapshot tool to copy any area as an image.")
 
-    def _place_text(self, pt):
+    def _place_text(self, page_idx: int, pt):
         text, ok = QInputDialog.getMultiLineText(self, "Add Text", "Text to place at this spot:")
         if ok and text.strip():
-            self.add_edit(self._edit("text", [pt], text=text.rstrip()))
+            self.add_edit(self._edit("text", page_idx, [pt], text=text.rstrip()))
 
-    def _place_image(self, pt):
+    def _place_image(self, page_idx: int, pt):
         path = self.style.get("image")
         if not path or not os.path.isfile(path):
             self.message.emit("Pick an image first (toolbar: Sign/Image).")
@@ -858,31 +1080,30 @@ class PdfReaderCanvas(QGraphicsView):
             return
         w = 160.0
         h = w * img.height() / max(1, img.width())
-        self.add_edit(self._edit("image", [pt, (pt[0] + w, pt[1] + h)], image_path=path))
+        self.add_edit(self._edit("image", page_idx, [pt, (pt[0] + w, pt[1] + h)], image_path=path))
 
-    def _make_highlight(self, a, b):
+    def _make_highlight(self, page_idx: int, a, b):
         drag = pymupdf.Rect(a, b)
         drag.normalize()
-        # Reuse cached text layer instead of re-parsing the PDF on the UI thread
-        words = self._ensure_text()["words"]
+        words = self._ensure_text(page_idx)["words"]
         rects = []
         for w in words:
             cx, cy = (w[0] + w[2]) * 0.5, (w[1] + w[3]) * 0.5
             if drag.x0 <= cx <= drag.x1 and drag.y0 <= cy <= drag.y1:
                 rects.append((w[0], w[1], w[2], w[3]))
         if rects:
-            self.add_edit(self._edit("highlight", [a], rects=rects))
+            self.add_edit(self._edit("highlight", page_idx, [a], rects=rects))
         else:
             self.message.emit("No selectable text there — highlighted the area instead.")
-            self.add_edit(self._edit("area_highlight", [a, b]))
+            self.add_edit(self._edit("area_highlight", page_idx, [a, b]))
 
-    def _erase_at(self, pt):
-        pos = QPointF(pt[0] * self.base_zoom, pt[1] * self.base_zoom)
+    def _erase_at(self, page_idx: int, pt):
+        scene_pos = self._page_to_scene(page_idx, pt[0], pt[1])
         for ed in reversed(self.pending):
             it = ed.get("_item")
-            if ed["page"] == self.page_index and it is not None:
+            if ed["page"] == page_idx and it is not None:
                 try:
-                    hit = it.sceneBoundingRect().adjusted(-6, -6, 6, 6).contains(pos)
+                    hit = it.sceneBoundingRect().adjusted(-6, -6, 6, 6).contains(scene_pos)
                 except RuntimeError:
                     hit = False
                 if hit:
@@ -893,7 +1114,7 @@ class PdfReaderCanvas(QGraphicsView):
                     return
         deleted = False
         with self.doc_lock:
-            page = self.doc[self.page_index]
+            page = self.doc[page_idx]
             p = pymupdf.Point(*pt) * page.derotation_matrix
             for annot in page.annots() or []:
                 if annot.rect.contains(p):
@@ -901,9 +1122,10 @@ class PdfReaderCanvas(QGraphicsView):
                     deleted = True
                     break
         if deleted:
-            self.invalidate_page(self.page_index)
+            self.invalidate_page(page_idx)
             self.doc_changed.emit()
-            self.render_page_sync(keep_view=True)
+            self._sync_visible_bases()
+            self._sharpen_timer.start()
             return
         self.message.emit("Nothing to erase here.")
 
@@ -913,43 +1135,35 @@ class PdfReaderCanvas(QGraphicsView):
             r = self.page_rect(self.page_index)
             w = r.height if (self._view_rot % 180 == 90) else r.width
             if w > 0:
-                self.set_zoom_smooth(max(200, self.viewport().width() - 30) / w)
+                self.set_zoom_smooth(max(200, self.viewport().width() - 48) / w)
 
     def fit_page(self):
         if self._page_rects:
             r = self.page_rect(self.page_index)
             w, h = (r.height, r.width) if (self._view_rot % 180 == 90) else (r.width, r.height)
             if w > 0 and h > 0:
-                self.set_zoom_smooth(min(max(200, self.viewport().width() - 30) / w,
-                                         max(200, self.viewport().height() - 30) / h))
+                z = min(max(200, self.viewport().width() - 48) / w,
+                        max(200, self.viewport().height() - 40) / h)
+                self.set_zoom_smooth(z)
+                ox, oy = self._page_origin(self.page_index)
+                self.centerOn(ox + r.width * 0.5, oy + r.height * 0.5)
 
     def wheelEvent(self, event):
+        self._stop_scroll_anim()
         if event.modifiers() & Qt.ControlModifier:
             angle = event.angleDelta().y()
             if angle:
                 self.set_zoom_smooth(self.target_zoom * 1.0015 ** angle)
             event.accept()
             return
-        # Wheel past the top/bottom edge flips to the previous/next page
-        bar = self.verticalScrollBar()
-        d = event.angleDelta().y()
-        now = time.monotonic()
-        if d < 0 and bar.value() >= bar.maximum() and now - self._last_page_flip > 0.3:
-            self._last_page_flip = now
-            self.page_step_requested.emit(1)
-            event.accept()
-            return
-        if d > 0 and bar.value() <= bar.minimum() and now - self._last_page_flip > 0.3:
-            self._last_page_flip = now
-            self.page_step_requested.emit(-1)
-            event.accept()
-            return
+        # Native smooth continuous vertical scrolling straight across pages!
         super().wheelEvent(event)
 
 
 class DocumentTab(QWidget):
-    """One PDF: sidebar (thumbnails / bookmarks) + canvas, plus save / dirty tracking."""
+    """One PDF: resizable sidebar (thumbnails / bookmarks) + continuous-scroll canvas."""
     modified_changed = Signal()
+    page_changed = Signal(int)
 
     def __init__(self, file_path: str):
         super().__init__()
@@ -983,7 +1197,7 @@ class DocumentTab(QWidget):
         self.thumb_list.setResizeMode(QListWidget.Adjust)
         self.thumb_list.setIconSize(QSize(THUMB_W, THUMB_H))
         self.thumb_list.setSpacing(6)
-        self.thumb_list.currentRowChanged.connect(self.go_to_page)
+        self.thumb_list.currentRowChanged.connect(lambda row: self.go_to_page(row, animate=True))
         self.nav_tabs.addTab(self.thumb_list, "Pages")
 
         self.toc_tree = QTreeWidget()
@@ -1005,7 +1219,7 @@ class DocumentTab(QWidget):
         self.canvas = PdfReaderCanvas(file_path, self.doc, 0, doc_lock=self.doc_lock, engine=self.engine)
         self.canvas.pending_changed.connect(self.modified_changed)
         self.canvas.doc_changed.connect(self._on_canvas_doc_changed)
-        self.canvas.page_step_requested.connect(self._step_from_wheel)
+        self.canvas.page_changed.connect(self._on_canvas_page_changed)
 
         self.splitter.addWidget(self.nav_tabs)
         self.splitter.addWidget(self.canvas)
@@ -1025,6 +1239,16 @@ class DocumentTab(QWidget):
     @property
     def has_unsaved(self) -> bool:
         return self.modified or bool(self.canvas.pending)
+
+    def _on_canvas_page_changed(self, index: int):
+        self.thumb_list.blockSignals(True)
+        self.thumb_list.setCurrentRow(index)
+        self.thumb_list.blockSignals(False)
+        item = self.thumb_list.item(index)
+        if item is not None:
+            self.thumb_list.scrollToItem(item)
+        self._thumb_timer.start()
+        self.page_changed.emit(index)
 
     def _on_canvas_doc_changed(self):
         self._thumbs_done.discard(self.canvas.page_index)
@@ -1053,7 +1277,8 @@ class DocumentTab(QWidget):
         self.canvas.clear_pending()
         self.modified = True
         self.modified_changed.emit()
-        self.canvas.render_page_sync(keep_view=True)
+        self.canvas._sync_visible_bases()
+        self.canvas._sharpen_timer.start()
         self._thumb_timer.start()
         return True
 
@@ -1081,7 +1306,7 @@ class DocumentTab(QWidget):
         self.modified = False
         self._needs_full_save = False
         self._search_last_page = None
-        self.canvas.render_page_sync()
+        self.canvas.render_page_sync(keep_view=True)
         self.populate_thumbnails()
         self.populate_toc()
         self.modified_changed.emit()
@@ -1158,7 +1383,7 @@ class DocumentTab(QWidget):
 
     def _blank_thumb_icon(self) -> QIcon:
         pm = QPixmap(THUMB_W, THUMB_H)
-        pm.fill(QColor("#2d333b"))
+        pm.fill(QColor("#282e37"))
         return QIcon(pm)
 
     def populate_thumbnails(self):
@@ -1233,13 +1458,11 @@ class DocumentTab(QWidget):
     def _on_toc_clicked(self, item, _col):
         target = item.data(0, Qt.UserRole)
         if isinstance(target, int):
-            self.go_to_page(target)
+            self.go_to_page(target, animate=True)
 
-    def go_to_page(self, index: int):
+    def go_to_page(self, index: int, animate: bool = False):
         if 0 <= index < len(self.canvas._page_rects):
-            self.canvas.page_index = index
-            self.canvas.search_rects = []
-            self.canvas.render_page_sync()
+            self.canvas.scroll_to_page(index, animate=animate)
             self.thumb_list.blockSignals(True)
             self.thumb_list.setCurrentRow(index)
             self.thumb_list.blockSignals(False)
@@ -1247,15 +1470,7 @@ class DocumentTab(QWidget):
             if item is not None:
                 self.thumb_list.scrollToItem(item)
             self._thumb_timer.start()
-            self.modified_changed.emit()   # keep toolbar page box & sheet size synced
-
-    def _step_from_wheel(self, delta: int):
-        target = self.canvas.page_index + delta
-        if 0 <= target < len(self.canvas._page_rects):
-            self.go_to_page(target)
-            bar = self.canvas.verticalScrollBar()
-            bar.setValue(bar.minimum() if delta > 0 else bar.maximum())
-            self.modified_changed.emit()   # lets the toolbar page box resync
+            self.page_changed.emit(index)
 
     # ---------------------------------------------------------------- background search
     def start_search(self, query: str):
@@ -1267,19 +1482,25 @@ class DocumentTab(QWidget):
         start_page = self._search_last_page if same_query else self.canvas.page_index
         inclusive = not same_query
         self._search_query = query
-        self.canvas.message.emit(f"Searching for '{query}'...")
+        self.canvas.message.emit(f"Searching for '{query}'…")
         self.engine.request_search(self._search_gen, query, start_page, inclusive=inclusive)
 
     def _on_search_match(self, gen: int, p_idx: int, rects: list[pymupdf.Rect]):
         if gen != self._search_gen:
             return
         self._search_last_page = p_idx
-        self.go_to_page(p_idx)
+        self.canvas._search_page = p_idx
         self.canvas.search_rects = rects
-        self.canvas._redraw_overlays()
+        self.canvas._draw_search_highlights()
+        self.canvas.page_index = p_idx
         if rects:
-            self.canvas.scroll_to_rect(rects[0])
-        self.modified_changed.emit()   # sync toolbar page counter
+            self.canvas.scroll_to_rect(rects[0], page_idx=p_idx)
+        self.canvas._sync_visible_bases()
+        self.canvas._sharpen_timer.start()
+        self.thumb_list.blockSignals(True)
+        self.thumb_list.setCurrentRow(p_idx)
+        self.thumb_list.blockSignals(False)
+        self.page_changed.emit(p_idx)
         self.canvas.message.emit(f"Found {len(rects)} match(es) on Page {p_idx + 1}")
 
     def _on_search_done(self, gen: int, query: str, found: bool):

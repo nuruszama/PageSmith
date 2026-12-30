@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 import modules
 from modules.pdfreader import DocumentTab, PdfReaderCanvas
 
-APP_VERSION = "v0.3.12"
+APP_VERSION = "v0.4.0"
 GITHUB_REPO = "nuruszama/PageSmith"
 MAX_RECENT_FILES = 8
 
@@ -322,7 +322,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PageSmith")
+        self.setWindowTitle("PageSmith — 64-Bit PDF Studio by Abdul Samad")
         self.resize(1380, 880)
         self.setAcceptDrops(True)
         self.loaded_plugins: list = []
@@ -487,12 +487,12 @@ class MainWindow(QMainWindow):
             if self._zoom_sync_hook:
                 self._zoom_sync_hook(tab.canvas.target_zoom)
             pdf_name = os.path.basename(tab.file_path)
-            self.setWindowTitle(f"{pdf_name} — PageSmith")
+            self.setWindowTitle(f"{pdf_name} — PageSmith by Abdul Samad")
             tab.canvas.set_tool(self.active_tool)
         else:
             self.main_toolbar.setVisible(False)
             self.central_stack.setCurrentWidget(self.welcome_slot)
-            self.setWindowTitle(f"PageSmith {APP_VERSION}")
+            self.setWindowTitle(f"PageSmith by Abdul Samad ({APP_VERSION})")
             self.recent_changed.emit()
 
         self._update_page_size_label(tab)

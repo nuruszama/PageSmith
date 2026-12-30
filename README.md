@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icon.png" alt="PageSmith Logo" width="110" />
   <h1>PageSmith</h1>
-  <p><strong>A fast, portable 64-bit PDF reader and document studio built for heavy engineering drawings and everyday workflows.</strong></p>
+  <p><strong>A fast 64-bit PDF reader and document studio by Abdul Samad — built for heavy engineering drawings and everyday workflows.</strong></p>
 
   <p>
     <a href="https://github.com/nuruszama/PageSmith/releases/latest">
@@ -39,7 +39,8 @@ Grab the latest compiled binaries directly from the **[Releases](https://github.
 
 | Platform | Binary | Notes |
 | :--- | :--- | :--- |
-| **Windows 11 / 10 (64-bit)** | `PageSmith.exe` | Standalone portable `.exe` — double-click or set as default `.pdf` handler |
+| **Windows 11 / 10 (64-bit Installer)** | `PageSmith-Setup.exe` | Standard Windows installer (per-user or all-users, `.pdf` association, clean uninstall) |
+| **Windows 11 / 10 (64-bit Portable)** | `PageSmith.exe` | Standalone portable `.exe` — double-click or set as default `.pdf` handler |
 | **Linux (`x86_64`)** | `PageSmith` | Run `chmod +x PageSmith && ./PageSmith` |
 
 ---

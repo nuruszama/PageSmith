@@ -197,10 +197,22 @@ class UpdateCheckWorker(QThread):
 
             target_asset = "PageSmith.exe" if sys.platform == "win32" else "PageSmith"
             download_url = ""
+            # If installed in a protected folder (e.g. C:\Program Files\), prefer the Setup installer
+            use_installer = (
+                sys.platform == "win32"
+                and getattr(sys, "frozen", False)
+                and not _can_write_dir(os.path.dirname(real_exe_path()))
+            )
+            installer_url = ""
             for asset in data.get("assets", []):
-                if asset.get("name") == target_asset:
+                name = asset.get("name", "")
+                if name == target_asset:
                     download_url = asset.get("browser_download_url", "")
-                    break
+                elif name == "PageSmith-Setup.exe":
+                    installer_url = asset.get("browser_download_url", "")
+
+            if use_installer and installer_url:
+                download_url = installer_url
 
             if download_url:
                 notes = (data.get("body") or "Bug fixes and new features.").strip()
@@ -388,7 +400,10 @@ class UpdaterPlugin:
         def on_downloaded(temp_bin_path: str):
             state["done"] = True
             prog.close()
-            self._apply_binary_replacement(temp_bin_path)
+            if download_url.endswith("PageSmith-Setup.exe"):
+                self._launch_windows_installer(temp_bin_path)
+            else:
+                self._apply_binary_replacement(temp_bin_path)
 
         def on_failed(err: str):
             state["done"] = True
@@ -404,6 +419,32 @@ class UpdaterPlugin:
         worker.finished.connect(on_downloaded)
         worker.failed.connect(on_failed)
         worker.start()
+
+    def _launch_windows_installer(self, setup_path: str):
+        """Launch PageSmith-Setup.exe (handles UAC elevation for Program Files installs)."""
+        if not self.ctx.window.confirm_close_all():
+            try:
+                os.remove(setup_path)
+            except OSError:
+                pass
+            return
+        for i in range(self.ctx.tabs.count()):
+            tab = self.ctx.tabs.widget(i)
+            if hasattr(tab, "dispose"):
+                tab.dispose()
+        try:
+            # os.startfile triggers UAC cleanly on Windows if the installer needs elevation
+            exe_dir = os.path.dirname(real_exe_path())
+            if sys.platform == "win32":
+                os.startfile(setup_path, "open", f'/DIR="{exe_dir}"')
+            else:
+                subprocess.Popen([setup_path], start_new_session=True, close_fds=True)
+            QApplication.quit()
+        except Exception as exc:
+            QMessageBox.critical(
+                self.ctx.window, "Installer Launch Failed",
+                f"Downloaded installer to:\n{setup_path}\n\nCould not start it automatically: {exc}"
+            )
 
     def _apply_binary_replacement(self, new_bin_path: str):
         current_exe = real_exe_path()

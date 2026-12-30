@@ -7,6 +7,8 @@ into the single-file executable without editing main.py.
 from modules import welcome
 from modules import tools
 from modules import pdfeditor
+from modules import signatures
+from modules import forms
 from modules import organizer
 from modules import printing
 from modules import updater
@@ -18,6 +20,8 @@ def register_all(ctx) -> list:
         welcome,
         tools,
         pdfeditor,
+        signatures,
+        forms,
         organizer,
         printing,
         updater,

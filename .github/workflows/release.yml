@@ -1,4 +1,4 @@
-name: Build Portable Releases
+name: Build Portable & Installer Releases
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g., v0.2.3)'
+        description: 'Release tag (e.g., v0.4.0)'
         required: true
-        default: 'v0.2.3'
+        default: 'v0.4.0'
 
 permissions:
   contents: write
@@ -55,17 +55,41 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           sed -i "s/^APP_VERSION = .*/APP_VERSION = \"${TAG}\"/" main.py
 
+          EXTRA_FLAGS="--collect-submodules modules --collect-submodules pyhanko --collect-submodules pyhanko_certvalidator --collect-data pyhanko"
+
           if [ -f "assets/icon.png" ]; then
             python -c "from PIL import Image; img = Image.open('assets/icon.png').convert('RGBA'); img.save('assets/icon.ico', format='ICO', sizes=[(256,256),(128,128),(64,64),(32,32),(16,16)])"
             if [[ "${{ runner.os }}" == "Windows" ]]; then
-              pyinstaller --noconfirm --windowed --onefile --clean --collect-submodules modules --icon="assets/icon.ico" --add-data "assets/icon.png;assets" --name PageSmith main.py
+              pyinstaller --noconfirm --windowed --onefile --clean $EXTRA_FLAGS --icon="assets/icon.ico" --add-data "assets/icon.png;assets" --name PageSmith main.py
             else
-              pyinstaller --noconfirm --windowed --onefile --clean --collect-submodules modules --add-data "assets/icon.png:assets" --name PageSmith main.py
+              pyinstaller --noconfirm --windowed --onefile --clean $EXTRA_FLAGS --add-data "assets/icon.png:assets" --name PageSmith main.py
             fi
           else
             echo "WARNING: assets/icon.png not found!"
-            pyinstaller --noconfirm --windowed --onefile --clean --collect-submodules modules --name PageSmith main.py
+            pyinstaller --noconfirm --windowed --onefile --clean $EXTRA_FLAGS --name PageSmith main.py
           fi
+
+      - name: Build Windows Installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $ver = $tag.TrimStart('v', 'V')
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$ver" "installer\PageSmith.iss"
+          if (-not (Test-Path "dist\PageSmith-Setup.exe")) {
+            throw "Installer build failed: dist\PageSmith-Setup.exe not found"
+          }
+
+      - name: Upload Windows Installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PageSmith-Setup.exe
+          path: dist/PageSmith-Setup.exe
 
       - name: Move binary for release
         shell: bash
